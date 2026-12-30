@@ -1,0 +1,37 @@
+name: Check harness sources
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  harness-sources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check E2E compile lists against app sources
+        run: bash Tools/verify/check-harness-sources.sh
+
+  macos-compile:
+    needs: harness-sources
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the shared core and link the AppKit harnesses
+        env:
+          IINE_SKIP_BUILD: '1'
+          IINE_COMPILE_ONLY: '1'
+        run: |
+          mkdir -p .build/release
+          swiftc -O -whole-module-optimization -parse-as-library -module-name IineCore \
+            -target "$(uname -m)-apple-macos12.0" -emit-object -emit-module \
+            -emit-module-path .build/release/IineCore.swiftmodule \
+            Sources/IineCore/*.swift -o .build/release/IineCore.o
+          for script in Tools/verify/run-*-e2e.sh Tools/verify/build-resource-bench.sh; do
+            if [ "$script" = Tools/verify/run-cli-e2e.sh ]; then continue; fi
+            bash "$script"
+          done
