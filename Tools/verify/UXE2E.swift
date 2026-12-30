@@ -236,7 +236,8 @@ private final class UXHarness {
         arrow.mouseEntered(with: mouse(arrow, type: .mouseMoved, point: CGPoint(x: 10, y: 10)))
         arrow.mouseExited(with: mouse(arrow, type: .mouseMoved, point: CGPoint(x: -1, y: -1)))
         check(arrow.isSelected && (arrow.layer?.backgroundColor?.alpha ?? 0) > 0, "TOOLBAR 鼠标离开后保留工具选中态")
-        let stateIconColors = try [toolbar.penButton, toolbar.lineStyleButton].map {
+        let stateIconButtons: [NSButton] = [toolbar.penButton, toolbar.lineStyleButton]
+        let stateIconColors = try stateIconButtons.map {
             try resolvedColor($0.contentTintColor ?? .labelColor, for: $0)
         }
         check(stateIconColors.allSatisfy { luminance($0) < 0.2 },
