@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-macOS%2012%2B-black)](https://www.apple.com/macos/)
 [![Language](https://img.shields.io/badge/Swift-AppKit-orange)](https://www.swift.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)]()
-[![Tests](https://img.shields.io/badge/tests-352%20unit%20%2B%205%20E2E-brightgreen)]()
+[![Check harness sources](https://github.com/Yaosc972/ii-ne/actions/workflows/harness-sources.yml/badge.svg)](https://github.com/Yaosc972/ii-ne/actions/workflows/harness-sources.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [产品主页](https://yaosc972.github.io/ii-ne/) · [中文](#中文) · [English](#english)
@@ -157,9 +157,11 @@ snip whiteboard --color red   # 白板模式
 ./Tools/verify/run-p3-pin-e2e.sh        # 贴图
 ./Tools/verify/run-cli-e2e.sh           # 命令行
 ./Tools/verify/run-settings-e2e.sh      # 设置
+./Tools/verify/run-ux-e2e.sh            # 截图交互与文字工作台
+./Tools/verify/run-resource-e2e.sh      # 资源释放与异步任务
 ```
 
-当前基线：**352 个单元测试 / 48 个套件**，E2E 覆盖 37 + 98 + 62 + 70 + 32 项。
+测试数量以运行结果为准。CI 在 Linux 上核对 AppKit 验收脚本的编译参数，在 macOS 上编译并链接验收程序。界面操作需要在登录的 Mac 上运行。
 
 `build.sh` 兼容只有 Command Line Tools 的环境：存在 `.env-tools/swiftc-manifest` 兼容层时会自动使用。
 该目录是本机专用的，已被 gitignore。
@@ -336,9 +338,11 @@ End to end suites live in `Tools/verify` and drive real windows on screen:
 ./Tools/verify/run-p3-pin-e2e.sh        # pin windows
 ./Tools/verify/run-cli-e2e.sh           # command line
 ./Tools/verify/run-settings-e2e.sh      # settings
+./Tools/verify/run-ux-e2e.sh            # capture interactions and text workbench
+./Tools/verify/run-resource-e2e.sh      # resource lifetime and async tasks
 ```
 
-Current baseline: **352 unit tests across 48 suites**, plus 37 + 98 + 62 + 70 + 32 end to end checks.
+The test runners report the current counts. CI checks the AppKit compiler arguments on Linux and compiles and links the harnesses on macOS. Run the UI checks in a logged-in Mac session.
 
 `build.sh` works with Command Line Tools only: when a local `.env-tools/swiftc-manifest`
 compatibility shim exists it is picked up automatically. That directory is machine specific and

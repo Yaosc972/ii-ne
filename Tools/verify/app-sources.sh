@@ -26,16 +26,17 @@ iine_app_source_list() {
     fi
     local app_dir
     app_dir="$(iine_app_source_root "$root")"
-    (cd "$root" && find "$app_dir" -name '*.swift' ! -name 'main.swift' | LC_ALL=C sort)
+    (cd "$root" && find "$app_dir" -type f -name '*.swift' ! -path "$app_dir/main.swift" | LC_ALL=C sort)
 }
 
 iine_load_app_sources() {
     APP_SOURCES=()
-    local source
+    local source paths
+    paths="$(iine_app_source_list "${1:-}")" || return 1
     while IFS= read -r source; do
         [ -n "$source" ] || continue
         APP_SOURCES+=("$source")
-    done < <(iine_app_source_list "${1:-}")
+    done <<< "$paths"
     if [ "${#APP_SOURCES[@]}" -eq 0 ]; then
         echo "Tools/verify/app-sources.sh found no AppKit sources to compile" >&2
         return 1
