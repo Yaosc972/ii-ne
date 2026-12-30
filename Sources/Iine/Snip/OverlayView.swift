@@ -47,6 +47,7 @@ final class OverlayView: NSView {
     private(set) var selectionRect: CGRect = .zero {
         didSet {
             guard selectionRect != oldValue else { return }
+            endInlineTranslation(republish: false)
             window?.invalidateCursorRects(for: self)
         }
     }
@@ -98,6 +99,7 @@ final class OverlayView: NSView {
     /// 最近成功输出的截图。0 表示本次实时冻结帧，1 是最新历史。
     private let history: [CaptureHistoryEntry]
     private(set) var historyIndex = 0
+    private var suspendedCanvases: [Int: AnnotationCanvas] = [:]
     /// warp 不生效只提示一次，避免每次按键刷日志。
     private var didWarnCursorWarp = false
 
@@ -141,7 +143,11 @@ final class OverlayView: NSView {
         bar.onCancel = { [weak self] in self?.requestCancel() }
         bar.onScrollingCapture = { [weak self] in self?.requestScrollingCapture() }
         bar.onAspectRatioChange = { [weak self] ratio in self?.selectionAspectRatio = ratio }
-        bar.onTranslationTargetChange = { [weak self] target in self?.translationTarget = target }
+        bar.onTranslationTargetChange = { [weak self] target in
+            guard let self, target != self.translationTarget else { return }
+            self.translationTarget = target
+            if self.translationBar != nil { self.retryTranslation() }
+        }
         bar.onSizeChange = { [weak self] in self?.updateActionBar() }
         bar.updateTranslationTarget(translationTarget)
         bar.isHidden = true
@@ -170,10 +176,16 @@ final class OverlayView: NSView {
     private var elementQueryRunning = false
 
     deinit {
+        translationTask?.cancel()
         if let scrollKeyObserver { NotificationCenter.default.removeObserver(scrollKeyObserver) }
     }
 
     private var canvas: AnnotationCanvas?
+    private var translationTask: Task<Void, Never>?
+    private var translationBar: InlineTranslationBar?
+    private var translationResult: (image: CGImage, preview: NSImage, text: String)?
+    private var showingTranslation: Bool { translationBar?.mode.selectedSegment == 1 && translationResult != nil }
+    private var displayedSource: CGImage { showingTranslation ? translationResult?.image ?? activeSource : activeSource }
 
     /// 待导出标注。控制器在复制 / 保存时按 displayID 来取。
     var annotations: [Annotation] { canvas?.annotations ?? [] }
@@ -273,7 +285,8 @@ final class OverlayView: NSView {
         if activeImageRect != bounds {
             frozenImage.draw(in: bounds)
         }
-        activeImage.draw(in: activeImageRect)
+        let displayed = showingTranslation ? translationResult?.preview ?? activeImage : activeImage
+        displayed.draw(in: activeImageRect)
         // 白板底图就是用户要导出的背景：纯色不应被遮罩压暗，透明要让实时桌面透出。
         if !whiteboardMode {
             drawMask()
@@ -559,9 +572,16 @@ final class OverlayView: NSView {
     // MARK: - 二次编辑
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, translationBar != nil, canvas?.isInteracting != true,
+           canvas?.hasPendingPolyline != true, canvas?.isEditingText != true {
+            endInlineTranslation()
+            return
+        }
         if case .scrolling = phase {
             if event.keyCode == 36 || event.keyCode == 76 {
                 NotificationCenter.default.post(name: .snipScrollFinishRequested, object: self)
+            } else if event.keyCode == 49, !event.isARepeat {
+                onToggleScrollPause?()
             } else if event.keyCode == 53 {
                 NotificationCenter.default.post(name: .snipScrollCancelRequested, object: self)
             }
@@ -584,6 +604,8 @@ final class OverlayView: NSView {
             updateActionBar()
         case 36, 76:
             guard canOutput else { return }
+            requestCopy()
+        case 8 where modifiers == .command && canOutput:
             requestCopy()
         case 1 where modifiers == [.command, .shift]:
             if canOutput { requestSave(quick: true) }
@@ -668,6 +690,7 @@ final class OverlayView: NSView {
     }
 
     private var scrollKeyObserver: NSObjectProtocol?
+    var onToggleScrollPause: (() -> Void)?
     /// 滚动期间覆盖层是否已切成穿透模式（冻结帧不能再画，否则又变成整屏遮挡）。
     private var scrollingThrough = false
 
@@ -684,6 +707,7 @@ final class OverlayView: NSView {
         scrollingPreviewPixelSize = nil
         scrollingFrameCount = 0
         scrollingMessage = nil
+        canvas?.isHidden = true
         toolbar.isHidden = true
         window?.ignoresMouseEvents = true
         window?.makeKey()
@@ -711,7 +735,7 @@ final class OverlayView: NSView {
     }
 
     /// 滚动阶段覆盖层提示（工具条此时隐藏，消息只能画在覆盖层上）。主线程调用。
-    func setScrollingMessage(_ text: String) {
+    func setScrollingMessage(_ text: String?) {
         scrollingMessage = text
         needsDisplay = true
     }
@@ -723,6 +747,7 @@ final class OverlayView: NSView {
         }
         scrollingThrough = false
         onScrollFocusLost = nil
+        onToggleScrollPause = nil
         if let observer = scrollKeyObserver {
             NotificationCenter.default.removeObserver(observer)
             scrollKeyObserver = nil
@@ -732,6 +757,8 @@ final class OverlayView: NSView {
         scrollingFrameCount = 0
         scrollingMessage = nil
         window?.ignoresMouseEvents = false
+        canvas?.isHidden = false
+        window?.makeFirstResponder(self)
         phase = .ready
         updateActionBar()
         needsDisplay = true
@@ -876,35 +903,42 @@ final class OverlayView: NSView {
     }
 
     /// index 0 是本次实时冻结帧，1... 是历史（1 为最新）。
-    /// 切到历史后自动选中回放图，按 Enter 即可复制或继续标注；翻回实时帧则清空选区。
+    /// 临时移出画布，回到该页时还原原选区、标注及撤销记录。
     private func stepHistory(_ delta: Int) {
+        guard !isEditingGesture, !isLeftButtonDown else { return }
         let next = min(max(historyIndex + delta, 0), history.count)
         guard next != historyIndex else { return }
         if next > 0, history[next - 1].editingImage != nil, let onReplayEditableHistory {
             onReplayEditableHistory(history[next - 1])
             return
         }
+        if let canvas {
+            canvas.finishEditing()
+            suspendedCanvases[historyIndex] = canvas
+        }
         historyIndex = next
         resetSelection()
         applyHistoryImage()
-        if historyIndex > 0 {
-            let entry = history[historyIndex - 1]
-            applyInitialSelection(historyRegionRect(entry) ?? activeImageRect)
+        if let saved = suspendedCanvases.removeValue(forKey: next) {
+            selectionRect = saved.frame
+            canvas = saved
+            addSubview(saved, positioned: .below, relativeTo: toolbar)
+            phase = .ready
+            publishSelection()
+            syncEditorToolbar()
+        } else if historyIndex > 0 {
+            selectReplayedHistory()
         }
+        window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
     /// 历史条目在源屏上的选区矩形，与原屏信息对不上时返回 nil。
     private func historyRegionRect(_ entry: CaptureHistoryEntry) -> CGRect? {
-        guard let region = entry.region, region.displayID == shot.displayID else { return nil }
-        return RectMath.clamp(
-            RectMath.toViewRect(
-                globalRect: region.rect,
-                displayBounds: shot.bounds,
-                viewHeight: bounds.height
-            ),
-            to: bounds
-        )
+        guard let region = entry.region, region.isUsable else { return nil }
+        let mapped = RepeatRegion.map(region, onto: shot.bounds)
+        guard !mapped.isEmpty else { return nil }
+        return RectMath.toViewRect(globalRect: mapped, displayBounds: shot.bounds, viewHeight: bounds.height)
     }
 
     private func applyHistoryImage() {
@@ -918,7 +952,8 @@ final class OverlayView: NSView {
         }
         let entry = history[historyIndex - 1]
         // 有整屏帧时铺满视图，选区单独由 region 决定，与 Snipaste 的回放一致。
-        if let frame = entry.fullFrame {
+        if let frame = entry.fullFrame, entry.region?.displayBounds.size == shot.bounds.size,
+           historyRegionRect(entry) != nil {
             activeImageRect = bounds
             activeImage = NSImage(cgImage: frame, size: bounds.size)
             activeSource = frame
@@ -927,7 +962,7 @@ final class OverlayView: NSView {
             return
         }
         // 旧条目只有选区图，退回按原位置摆放或等比居中。
-        let rect = historyRegionRect(entry) ?? Self.fittedImageRect(for: entry, in: bounds)
+        let rect = Self.fittedImageRect(for: entry, in: bounds)
         activeImageRect = rect
         activeImage = NSImage(cgImage: entry.image, size: rect.size)
         activeSource = entry.image
@@ -966,7 +1001,7 @@ final class OverlayView: NSView {
     func selectReplayedHistory() {
         guard historyIndex > 0 else { return }
         let entry = history[historyIndex - 1]
-        applyInitialSelection(historyRegionRect(entry) ?? activeImageRect)
+        applyInitialSelection(activeSource === entry.fullFrame ? historyRegionRect(entry) ?? activeImageRect : activeImageRect)
         needsDisplay = true
     }
 
@@ -1129,7 +1164,7 @@ final class OverlayView: NSView {
                 SnipNotificationKey.viewHeight: bounds.height,
                 SnipNotificationKey.scale: shot.scale,
                 SnipNotificationKey.displayID: shot.displayID,
-                SnipNotificationKey.sourceImage: activeSource,
+                SnipNotificationKey.sourceImage: displayedSource,
                 SnipNotificationKey.cropRectPx: RectMath.imageRect(
                     fromViewRect: selectionRect,
                     displayedIn: activeImageRect,
@@ -1161,7 +1196,7 @@ final class OverlayView: NSView {
         )
         newCanvas.autoSelectOnCreation = autoSelectOnCreation
         newCanvas.receivesEvents = false
-        if historyIndex > 0, history.indices.contains(historyIndex - 1) {
+        if historyIndex > 0, activeSource === history[historyIndex - 1].fullFrame {
             newCanvas.restoreAnnotations(history[historyIndex - 1].annotations)
         }
         addSubview(newCanvas, positioned: .below, relativeTo: toolbar)
@@ -1197,11 +1232,17 @@ final class OverlayView: NSView {
         }
         toolbar.isHidden = false
         refreshUndoButtons()
-        toolbar.frame.origin = ToolbarPlacement.origin(
-            toolbarSize: toolbar.frame.size,
+        let extra = translationBar.map { $0.frame.width <= toolbar.availableStyleRowWidth ? 0 : $0.frame.height + 4 } ?? 0
+        let origin = ToolbarPlacement.origin(
+            toolbarSize: CGSize(width: toolbar.frame.width, height: toolbar.frame.height + extra),
             selection: selectionRect,
             within: bounds
         )
+        toolbar.frame.origin = CGPoint(x: origin.x, y: origin.y + extra)
+        if let translationBar {
+            let y = extra == 0 ? origin.y - 4 : origin.y
+            translationBar.frame.origin = CGPoint(x: toolbar.frame.maxX - translationBar.frame.width, y: y)
+        }
     }
 
     private func selectTool(_ kind: ShapeKind) { canvas?.selectTool(kind) }
@@ -1246,12 +1287,24 @@ final class OverlayView: NSView {
         NotificationCenter.default.post(
             name: .snipTextRecognizeRequested,
             object: nil,
-            userInfo: [SnipNotificationKey.displayID: shot.displayID]
+            userInfo: [SnipNotificationKey.displayID: shot.displayID,
+                       SnipNotificationKey.translationTarget: translationTarget.rawValue]
         )
     }
 
     private func requestTranslate() {
         canvas?.finishEditing()
+        if let translationBar {
+            if translationResult != nil {
+                translationBar.mode.selectedSegment = showingTranslation ? 0 : 1
+                refreshTranslationPreview()
+            } else if translationTask != nil {
+                endInlineTranslation()
+            } else {
+                retryTranslation()
+            }
+            return
+        }
         NotificationCenter.default.post(
             name: .snipTranslateRequested,
             object: nil,
@@ -1260,6 +1313,78 @@ final class OverlayView: NSView {
                 SnipNotificationKey.translationTarget: translationTarget.rawValue,
             ]
         )
+    }
+
+    func beginInlineTranslation(image: CGImage, cropRectPx: CGRect, target: TranslationTarget,
+                                provider: any TranslationProvider,
+                                recognize: @escaping RecognitionResultWindow.Recognizer = { try await TextRecognizer.recognizeAsync(in: $0) }) {
+        guard canOutput, translationBar == nil else { return }
+        let bar = InlineTranslationBar()
+        translationBar = bar
+        bar.onClose = { [weak self] in self?.endInlineTranslation() }
+        bar.onRetry = { [weak self] in self?.retryTranslation() }
+        bar.onToggle = { [weak self] in self?.refreshTranslationPreview() }
+        bar.onCopy = { [weak self] in
+            guard let self, let result = self.translationResult else { return }
+            self.showToolbarMessage(ClipboardService.copyString(result.text) ? "译文已复制" : "复制失败，请重试")
+        }
+        bar.showProgress("正在识别文字…")
+        addSubview(bar)
+        toolbar.translateButton.isSelected = true
+        updateActionBar()
+        let base = activeSource
+        translationTask = Task { [weak self, weak bar] in
+            guard let bar else { return }
+            defer { if self?.translationBar === bar { self?.translationTask = nil } }
+            do {
+                let recognized = try await recognize(image)
+                try Task.checkCancellation()
+                let blocks = recognized.blocks.filter { !$0.bounds.isEmpty && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                guard !blocks.isEmpty else { throw TranslationError.unavailable("没有识别到文字，请调整选区") }
+                let language = TranslationTargetResolver.resolve(target, text: recognized.text)
+                let name = TranslationTarget(rawValue: language)?.title ?? language
+                bar.showProgress("正在翻译为" + name + "…")
+                let lines = try await provider.translateBlocks(blocks.map(\.text), to: language)
+                try Task.checkCancellation()
+                let rendered = try await InlineTranslation.render(base: base, cropRectPx: cropRectPx,
+                                                                   blocks: blocks, translations: lines)
+                guard !Task.isCancelled, let self, self.translationBar === bar else { return }
+                let translated = zip(blocks, lines).map { RecognizedTextBlock(text: $1, bounds: $0.bounds, confidence: $0.confidence) }
+                self.translationResult = (rendered, NSImage(cgImage: rendered, size: self.activeImageRect.size),
+                                          TextRecognitionResult(blocks: translated).text)
+                bar.showResult(language: name, translated: true)
+                self.refreshTranslationPreview()
+            } catch {
+                guard !Task.isCancelled, let self, self.translationBar === bar else { return }
+                let message = error is CancellationError ? "翻译已取消" : error.localizedDescription
+                bar.showFailure(message, maxWidth: self.toolbar.frame.width)
+                self.updateActionBar()
+            }
+        }
+    }
+
+    private func retryTranslation() {
+        endInlineTranslation()
+        requestTranslate()
+    }
+
+    private func refreshTranslationPreview() {
+        canvas?.updateBase(displayedSource, cropOriginPx: cropOriginPx(for: selectionRect), scale: activeScaleX)
+        publishSelection()
+        updateActionBar()
+        needsDisplay = true
+    }
+
+    func endInlineTranslation(republish: Bool = true) {
+        guard let bar = translationBar else { return }
+        translationTask?.cancel()
+        translationTask = nil
+        translationBar = nil
+        translationResult = nil
+        bar.removeFromSuperview()
+        toolbar.translateButton.isSelected = false
+        if republish { refreshTranslationPreview() }
+        else { canvas?.updateBase(activeSource, cropOriginPx: cropOriginPx(for: selectionRect), scale: activeScaleX) }
     }
 
     private func requestBarcodeScan() {
@@ -1273,6 +1398,12 @@ final class OverlayView: NSView {
 
     private func requestScrollingCapture() {
         guard case .ready = phase, !selectionRect.isEmpty else { return }
+        guard historyIndex == 0, !whiteboardMode else {
+            showToolbarMessage("滚动截图需要在实时屏幕上框选")
+            return
+        }
+        canvas?.finishEditing()
+        endInlineTranslation()
         NotificationCenter.default.post(name: .snipScrollRequested, object: self)
     }
 

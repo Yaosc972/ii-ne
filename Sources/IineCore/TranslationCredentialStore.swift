@@ -78,13 +78,22 @@ public struct TranslationCredentialStore {
     }
 
     public func load() -> String? {
+        try? loadForRequest()
+    }
+
+    public func loadForRequest() throws -> String? {
+        let unavailable = TranslationError.unavailable("无法读取钥匙串中的 API Key，请允许访问后重试")
         switch keychain.read(Self.service) {
         case .found(let key): return key
-        case .unavailable: return nil
+        case .unavailable: throw unavailable
         case .notFound:
-            guard case .found(let key) = keychain.read(LegacyBrandMigration.credentialService) else { return nil }
-            _ = save(key)
-            return key
+            switch keychain.read(LegacyBrandMigration.credentialService) {
+            case .found(let key):
+                _ = save(key)
+                return key
+            case .unavailable: throw unavailable
+            case .notFound: return nil
+            }
         }
     }
 

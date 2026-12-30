@@ -9,17 +9,21 @@ public struct ScrollOffsetEstimate {
     public let stickyBottomPx: Int
     /// 视口顶部「固定不动」的条带高度：标题栏、工具栏。向上滚动前插时同样要剔除。
     public let stickyTopPx: Int
+    /// 已对齐的重叠区域内，可从新帧重取的旧边缘行数。
+    public let overlapInsetPx: Int
 
     public init(
         offsetPx: CGFloat,
         confidence: Float,
         stickyBottomPx: Int = 0,
-        stickyTopPx: Int = 0
+        stickyTopPx: Int = 0,
+        overlapInsetPx: Int = 0
     ) {
         self.offsetPx = offsetPx
         self.confidence = confidence
         self.stickyBottomPx = stickyBottomPx
         self.stickyTopPx = stickyTopPx
+        self.overlapInsetPx = overlapInsetPx
     }
 }
 
@@ -120,14 +124,8 @@ public struct ScrollOffsetEstimator: ScrollOffsetEstimating {
         )
         // 参与比较的行数下限：重叠区太小时任何位移都能凑出低代价，必须排除。
         let minimumComparedRows = max(8, height / 10)
-        let sticky = stickyBottomHeight(
-            current: currentProfile, previous: previousProfile,
-            columns: profileColumns, height: height
-        )
-        let stickyTop = stickyTopHeight(
-            current: currentProfile, previous: previousProfile,
-            columns: profileColumns, height: height
-        )
+        let sticky = stickyHeight(currentProfile, previousProfile, height: height, fromTop: false)
+        let stickyTop = stickyHeight(currentProfile, previousProfile, height: height, fromTop: true)
         let stationary = fullScan(
             current: currentProfile, previous: previousProfile,
             columns: profileColumns, height: height, shifts: [0],
@@ -168,7 +166,9 @@ public struct ScrollOffsetEstimator: ScrollOffsetEstimating {
                 offsetPx: CGFloat(candidate.shift),
                 confidence: Float(max(0, 1 - candidate.cost / maximumMeanCost)),
                 stickyBottomPx: sticky,
-                stickyTopPx: stickyTop
+                stickyTopPx: stickyTop,
+                overlapInsetPx: overlapInset(currentProfile, previousProfile, shift: candidate.shift,
+                                             top: stickyTop, bottom: height - sticky)
             )
         }
         return nil
@@ -295,37 +295,66 @@ public struct ScrollOffsetEstimator: ScrollOffsetEstimating {
         return results
     }
 
-    // MARK: - 固定条带
+    /// 避开视口两端的渐隐区。在重叠区中间选上下两行最吻合、垂直变化最小的位置。
+    private func overlapInset(_ current: [Float], _ previous: [Float], shift: Int,
+                              top: Int, bottom: Int) -> Int {
+        let start = top + max(0, -shift)
+        let end = bottom - max(0, shift)
+        let overlap = end - start
+        guard shift != 0, overlap >= 8 else { return 0 }
+        let margin = min(128, overlap / 3)
+        let limit = min(192, overlap / 2)
+        var best = margin
+        var bestScore = Float.infinity
+        for inset in margin...limit {
+            let row = shift > 0 ? end - inset : start + inset
+            let a = row * profileColumns
+            let b = (row + shift) * profileColumns
+            var score: Float = 0
+            for column in 0..<profileColumns {
+                let u = a + column, v = b + column
+                score += abs(current[u] - previous[v]) + abs(current[u - profileColumns] - previous[v - profileColumns])
+                score += abs(current[u] - current[u - profileColumns])
+            }
+            if score < bestScore { best = inset; bestScore = score }
+            if score == 0 { break }
+        }
+        return best
+    }
 
-    /// 从画面底部往上数，统计「与上一帧同位置像素几乎一致」的连续行数。
-    /// 这些行不随内容滚动（输入框、工具条），拼接时要剔除。
-    private func stickyBottomHeight(
-        current: [Float],
-        previous: [Float],
-        columns: Int,
-        height: Int
-    ) -> Int {
+    /// 单色留白和半透明渐隐也会在同一位置相近。只有稳定的图文特征才支持裁掉首尾。
+    private func stickyHeight(_ current: [Float], _ previous: [Float], height: Int, fromTop: Bool) -> Int {
         guard height > 32 else { return 0 }
         let limit = height / 3
         var lastMatch = 0
         var gap = 0
         var matchedRun = 0
         var longestRun = 0
-        var y = height - 1
-        while y >= height - limit, y >= 0 {
-            if rowDifference(current, previous, row: y, columns: columns) <= stickyRowTolerance {
+        var detailedRows = 0
+        for distance in 0..<limit {
+            let y = fromTop ? distance : height - 1 - distance
+            let difference = rowDifference(current, previous, row: y, columns: profileColumns)
+            if difference <= stickyRowTolerance {
                 gap = 0
                 matchedRun += 1
                 longestRun = max(longestRun, matchedRun)
-                lastMatch = height - y
+                lastMatch = distance + 1
+                if difference <= 0.75 {
+                    let start = y * profileColumns
+                    let row = current[start..<(start + profileColumns)]
+                    let adjacent = (fromTop ? y + 1 : y - 1) * profileColumns
+                    let contrast = (row.max() ?? 0) - (row.min() ?? 0)
+                    if contrast >= 12 || abs(current[start] - current[adjacent]) >= 12 {
+                        detailedRows += 1
+                    }
+                }
             } else {
                 matchedRun = 0
                 gap += 1
                 if gap > maximumStickyGap { break }
             }
-            y -= 1
         }
-        return longestRun > maximumStickyGap ? lastMatch : 0
+        return longestRun > maximumStickyGap && detailedRows >= 3 ? lastMatch : 0
     }
 
     private func rowDifference(
@@ -340,36 +369,6 @@ public struct ScrollOffsetEstimator: ScrollOffsetEstimating {
             total += abs(current[rowBase + column] - previous[rowBase + column])
         }
         return CGFloat(total) / CGFloat(columns)
-    }
-
-    /// 从画面顶部往下数，统计「与上一帧同位置几乎一致」的连续行数（固定标题栏/工具条）。
-    private func stickyTopHeight(
-        current: [Float],
-        previous: [Float],
-        columns: Int,
-        height: Int
-    ) -> Int {
-        guard height > 32 else { return 0 }
-        let limit = height / 3
-        var lastMatch = 0
-        var gap = 0
-        var matchedRun = 0
-        var longestRun = 0
-        var y = 0
-        while y < limit, y < height {
-            if rowDifference(current, previous, row: y, columns: columns) <= stickyRowTolerance {
-                gap = 0
-                matchedRun += 1
-                longestRun = max(longestRun, matchedRun)
-                lastMatch = y + 1
-            } else {
-                matchedRun = 0
-                gap += 1
-                if gap > maximumStickyGap { break }
-            }
-            y += 1
-        }
-        return longestRun > maximumStickyGap ? lastMatch : 0
     }
 
     // MARK: - 分块一致性校验

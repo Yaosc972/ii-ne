@@ -14,6 +14,7 @@ swiftc -O -target "$(uname -m)-apple-macos12.0" \
     -I "$PWD/.build/release" \
     Sources/Iine/Snip/SnipController.swift \
     Sources/Iine/Snip/OverlayView.swift \
+    Sources/Iine/Snip/InlineTranslationBar.swift \
     Sources/Iine/Snip/SnipOverlayWindow.swift \
     Sources/Iine/Snip/TranslationResultWindow.swift \
     Sources/Iine/UI/AppComponents.swift \

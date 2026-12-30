@@ -1,5 +1,4 @@
 import Foundation
-import NaturalLanguage
 import Translation
 
 /// 系统自带翻译。本 SDK 的直连会话 init 在 macOS 26 起可用，低版本走 .unavailable。
@@ -16,16 +15,23 @@ public struct SystemTranslationProvider: TranslationProvider {
 
     @available(macOS 26.0, *)
     private func translateWithDetectedSource(_ text: String, target: Locale.Language) async throws -> String {
-        // 直连 init 要求显式源语言，选区文字用 NLLanguageRecognizer 现场识别。
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(text)
-        guard let detected = recognizer.dominantLanguage else {
+        guard let detected = TranslationTargetResolver.detectedSourceLanguage(text) else {
             throw TranslationError.unavailable("无法识别选区文字的源语言")
         }
-        let session = TranslationSession(
-            installedSource: Locale.Language(identifier: detected.rawValue),
-            target: target
-        )
+        let source = Locale.Language(identifier: detected)
+        guard source.languageCode != target.languageCode else {
+            throw TranslationError.unavailable("原文和目标语言相同，请更换目标语言或选择自动")
+        }
+        let downloadHint = "请在系统设置的「通用 → 语言与地区 → 翻译语言」下载所需语言后重试"
+        let status = await LanguageAvailability().status(from: source, to: target)
+        try Task.checkCancellation()
+        switch status {
+        case .installed: break
+        case .supported: throw TranslationError.unavailable(downloadHint)
+        case .unsupported: throw TranslationError.unavailable("系统翻译不支持这组语言，请更换目标语言或翻译服务")
+        @unknown default: break
+        }
+        let session = TranslationSession(installedSource: source, target: target)
         do {
             try await session.prepareTranslation()
             try Task.checkCancellation()
@@ -33,8 +39,7 @@ public struct SystemTranslationProvider: TranslationProvider {
             try Task.checkCancellation()
             return response.targetText
         } catch Translation.TranslationError.notInstalled {
-            // 实测：语言包未装时框架只给「Unable to Translate」，需换成可操作的提示。
-            throw TranslationError.unavailable("翻译语言包未安装，请先在系统中下载语言包后重试")
+            throw TranslationError.unavailable(downloadHint)
         } catch let error as Translation.TranslationError {
             throw TranslationError.unavailable(error.failureReason ?? error.errorDescription ?? "系统翻译不可用")
         }

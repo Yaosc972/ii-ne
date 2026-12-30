@@ -1733,6 +1733,18 @@ final class AnnotateHarness {
         } else {
             fail("AUTO-SELECT-TEXT", "selectedIDs=\(canvas.selectedIDs) 期望 [\(textID)]")
         }
+        let original = view.annotations[1].shape
+        let center = CGPoint(x: selection.minX + original.bounds.midX, y: selection.minY + original.bounds.midY)
+        let destination = CGPoint(x: center.x + 60, y: center.y - 20)
+        press(view, window: window, path: [center, destination, center])
+        let returned = view.annotations.last?.shape == original && !canvas.isEditingText
+        press(view, window: window, path: [center, destination])
+        if returned, view.annotations.count == 2, view.annotations.last?.id == textID,
+           view.annotations.last?.shape == original.translated(by: CGPoint(x: 60, y: -20)), !canvas.isEditingText {
+            pass("TEXT-MOVE", "文字工具直接拖动已有文字，拖回原点恢复原位置")
+        } else {
+            fail("TEXT-MOVE", "拖动文字时新建了输入框或原文字位移不符合手势")
+        }
         endSession()
     }
 
@@ -2908,8 +2920,8 @@ final class AnnotateHarness {
             name: .snipCommitted,
             object: nil,
             userInfo: [
-                SnipNotificationKey.viewRect: full,
-                SnipNotificationKey.viewHeight: full.height,
+                SnipNotificationKey.viewRect: view.selectionRect,
+                SnipNotificationKey.viewHeight: view.bounds.height,
                 SnipNotificationKey.scale: CGFloat(1),
                 SnipNotificationKey.displayID: view.shot.displayID,
                 SnipNotificationKey.sourceImage: qr,

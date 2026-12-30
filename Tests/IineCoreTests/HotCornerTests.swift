@@ -59,11 +59,16 @@ struct HotCornerTests {
         #expect(topRightOnly.update(cursor: topRight, screens: [screen], at: 11.5) == .topRight)
     }
 
-    @Test func eachScreenContributesItsOwnCorners() {
+    @Test func onlyExposedCornersFireAcrossOffsetDisplays() {
         var tracker = makeTracker()
-        let second = CGRect(x: 1440, y: 0, width: 1280, height: 800)
-        let secondTopLeft = CGPoint(x: 1441, y: 798)
-        #expect(tracker.update(cursor: secondTopLeft, screens: [screen, second], at: 0) == nil)
-        #expect(tracker.update(cursor: secondTopLeft, screens: [screen, second], at: 0.5) == .topLeft)
+        let screens = [CGRect(x: 0, y: 0, width: 1470, height: 956),
+                       CGRect(x: 1470, y: -124, width: 1920, height: 1080)]
+        for point in [CGPoint(x: 1469, y: 955), CGPoint(x: 1471, y: 955), CGPoint(x: 1469, y: 1)] {
+            #expect(tracker.update(cursor: point, screens: screens, at: 0) == nil)
+            #expect(tracker.update(cursor: point, screens: screens, at: 0.6) == nil)
+        }
+        let exposed = CGPoint(x: 1471, y: -123)
+        #expect(tracker.update(cursor: exposed, screens: screens, at: 1) == nil)
+        #expect(tracker.update(cursor: exposed, screens: screens, at: 1.5) == .bottomLeft)
     }
 }

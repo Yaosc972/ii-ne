@@ -14,7 +14,7 @@ final class PinWindow: NSWindow {
     /// 多选与整组拖动由控制器协调，窗口只把交互意图转过去。
     weak var pinController: PinController?
     var onRecognize: ((CGImage, CGFloat, Bool, NSWindow) -> Void)?
-    var translationTarget: TranslationTarget = .auto
+    var translationTarget = TranslationTarget(rawValue: SettingsStore().load().translationTargetLanguage) ?? .auto
     private(set) var transform: PinTransform = .identity
     /// 背景只影响绘制，不进入 transform，也不参与任何导出。
     private(set) var background: PinBackground = .transparent
@@ -476,7 +476,12 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     var baseSize: CGSize = .zero { didSet { updateEditorGeometry() } }
     var logicalPointSize: CGSize = .zero
     var visibleImageRect: CGRect = .zero
-    var transform: PinTransform = .identity { didSet { updateEditorGeometry() } }
+    var transform: PinTransform = .identity {
+        didSet {
+            updateEditorGeometry()
+            if transform.scale != oldValue.scale { toolbar.updateStyle(scale: transform.scale) }
+        }
+    }
     var background: PinBackground = .transparent
     var isSelected = false { didSet { needsDisplay = true } }
     private(set) var annotationCanvas: AnnotationCanvas?
@@ -522,6 +527,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     private var cropSelection: CGRect?
 
     private let hotZone: CGFloat = 8
+    private var mouseInside = false
     private var hoverTracking: NSTrackingArea?
     private lazy var toolbar = makeToolbar()
     private lazy var annotateBar = makeAnnotateBar()
@@ -548,6 +554,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
             width: size.width,
             height: size.height
         )
+        updateToolbarVisibility()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -569,12 +576,20 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        mouseInside = true
         toolbar.updateStyle(scale: transform.scale)
-        toolbar.isHidden = isAnnotating
+        updateToolbarVisibility()
     }
 
     override func mouseExited(with event: NSEvent) {
-        toolbar.isHidden = true
+        mouseInside = false
+        updateToolbarVisibility()
+    }
+
+    private func updateToolbarVisibility() {
+        // 小图至少留下可拖动区域；其余操作仍能通过右键菜单访问。
+        toolbar.isHidden = !mouseInside || isAnnotating || isCropping
+            || toolbar.frame.width > bounds.width || toolbar.frame.minY < hotZone * 2
     }
 
     private func makeToolbar() -> PinToolbar {
@@ -589,6 +604,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
         bar.onInverted = { [weak self] in self?.pinWindow?.toggleInverted() }
         bar.onCopy = { [weak self] in self?.copyImageFromMenu() }
         bar.onSave = { [weak self] in self?.saveImageFromMenu() }
+        bar.onRecognize = { [weak self] in self?.recognize(translate: $0) }
         bar.onAnnotate = { [weak self] in
             guard let self else { return }
             self.setAnnotateMode(!self.isAnnotating)
@@ -733,11 +749,12 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
         configureEditor()
         guard let canvas = annotationCanvas else { return }
         if active {
+            if isCropping { endCropMode() }
             beforeAnnotationMode = canvas.checkpoint()
             isAnnotating = true
             canvas.selectTool(.rect)
+            annotateBar.toolbar.updateTranslationTarget(pinWindow?.translationTarget ?? .auto)
             pinWindow?.attachAnnotateBar(annotateBar)
-            toolbar.isHidden = true
         } else {
             if discardingAnnotations, let beforeAnnotationMode { canvas.restoreCheckpoint(beforeAnnotationMode) }
             else { canvas.finishEditing() }
@@ -748,6 +765,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
             pinWindow?.detachAnnotateBar()
             window?.makeFirstResponder(self)
         }
+        updateToolbarVisibility()
         refreshAnnotateBar()
         window?.invalidateCursorRects(for: self)
     }
@@ -788,7 +806,10 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     }
 
     private func recognize(translate: Bool) {
-        guard let pinWindow, let image = pinWindow.flattenedImage() else { return }
+        guard let pinWindow, let image = pinWindow.flattenedImage() else {
+            showOutputMessage("无法合成图像")
+            return
+        }
         let scale = CGFloat(pinWindow.pasteImage.image.width) / max(1, pinWindow.pasteImage.pointSize.width)
         pinWindow.onRecognize?(image, scale, translate, pinWindow)
     }
@@ -968,6 +989,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
         guard !transform.isThumbnail, let pinWindow = window as? PinWindow else { return }
         pinWindow.makeKey()
         isCropping = true
+        updateToolbarVisibility()
         cropStart = nil
         cropSelection = nil
         needsDisplay = true
@@ -977,6 +999,7 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
 
     private func endCropMode() {
         isCropping = false
+        updateToolbarVisibility()
         cropStart = nil
         cropSelection = nil
         needsDisplay = true
@@ -984,7 +1007,9 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        if isAnnotating {
+        if isCropping {
+            endCropMode()
+        } else if isAnnotating {
             if annotationCanvas?.handleRightMouseDown(event) != true { setAnnotateMode(false) }
         } else { super.rightMouseDown(with: event) }
     }
@@ -998,6 +1023,8 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
         annotate.keyEquivalent = "e"
         annotate.keyEquivalentModifierMask = .command
         menu.addItem(annotate)
+        menu.addItem(actionItem("提取文字", #selector(extractTextFromMenu)))
+        menu.addItem(actionItem("翻译", #selector(translateFromMenu)))
         menu.addItem(.separator())
 
         menu.addItem(actionItem("复制图像", #selector(copyImageFromMenu)))
@@ -1154,6 +1181,8 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     }
 
     @objc private func annotateFromMenu() { setAnnotateMode(true) }
+    @objc private func extractTextFromMenu() { recognize(translate: false) }
+    @objc private func translateFromMenu() { recognize(translate: true) }
 
     @objc private func saveImageFromMenu() {
         guard let pinWindow, let image = pinWindow.flattenedImage(), let data = ImageOutput.pngData(from: image) else {
@@ -1188,7 +1217,10 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
     }
 
     private func quickSaveImage() {
-        guard let image = pinWindow?.flattenedImage(), let data = ImageOutput.pngData(from: image) else { return }
+        guard let image = pinWindow?.flattenedImage(), let data = ImageOutput.pngData(from: image) else {
+            showOutputMessage("无法合成图像")
+            return
+        }
         let directory = SettingsStore().load().quickSaveDirectory
         let store = directory.map { QuickSaveStore(directory: URL(fileURLWithPath: $0, isDirectory: true)) } ?? QuickSaveStore()
         do { _ = try store.write(data); showOutputMessage("图像已保存") }
@@ -1302,6 +1334,10 @@ final class PinContentView: NSView, NSSharingServicePickerDelegate {
         let key = (event.charactersIgnoringModifiers ?? "").lowercased()
         if flags == .command, key == "e" {
             setAnnotateMode(!isAnnotating)
+            return
+        }
+        if flags == [.command, .shift], key == "s" {
+            quickSaveImage()
             return
         }
         if isAnnotating {

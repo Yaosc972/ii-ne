@@ -29,6 +29,8 @@ public final class CaptureHistoryStore {
         let height: Double
         let displayBoundsWidth: Double
         let displayBoundsHeight: Double
+        let displayBoundsX: Double?
+        let displayBoundsY: Double?
 
         init(_ region: CaptureRegion) {
             displayID = region.displayID
@@ -38,6 +40,8 @@ public final class CaptureHistoryStore {
             height = region.rect.height
             displayBoundsWidth = region.displayBounds.width
             displayBoundsHeight = region.displayBounds.height
+            displayBoundsX = region.displayBounds.minX
+            displayBoundsY = region.displayBounds.minY
         }
 
         var captureRegion: CaptureRegion {
@@ -45,8 +49,8 @@ public final class CaptureHistoryStore {
                 displayID: displayID,
                 rect: CGRect(x: x, y: y, width: width, height: height),
                 displayBounds: CGRect(
-                    x: 0,
-                    y: 0,
+                    x: displayBoundsX ?? 0,
+                    y: displayBoundsY ?? 0,
                     width: displayBoundsWidth,
                     height: displayBoundsHeight
                 )

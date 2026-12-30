@@ -2,20 +2,13 @@ import CoreGraphics
 
 /// 把"抓到的帧"变成"拼好的长图"：估偏移 → 交给拼接器。
 ///
-/// 核心是**锚点链**：维护最近若干个「已经确定位置」的帧，新帧只要能跟其中任意一个配上，
-/// 就能算出它相对长图底部的累计位移。
-///
-/// 早期实现只保留一个"上一帧/最后一个已拼接帧"，并且一旦某帧配准失败就把链路标记为不可信、
-/// 之后只肯与最后一个已拼接帧比。结果是一帧失败就会连锁：内容早已滚远，旧帧永远配不上，
-/// 整场只剩一张首帧（实机日志：19 帧都估出了正确位移，却没有一帧被拼进长图）。
-/// 锚点链没有这个死结——跳过一两帧之后，新帧仍能和 4 个锚点里较近的那个配上，
-/// 位移直接包含跳过的那几帧，不会丢失。
+/// 每帧以首帧为原点定位。回滚到已覆盖的区间时只更新锚点，越过两端才拼入新内容。
 public final class ScrollCaptureEngine {
     /// 一个已知位置的参考帧。
     private struct Anchor {
         let frame: CGImage
-        /// 该帧相对「当前长图底部」的累计位移。正数=内容向下滚动（新内容从底部出现）。
-        let offsetFromBottom: CGFloat
+        /// 视口相对首帧的偏移，向下为正。
+        let position: CGFloat
     }
 
     /// 锚点最多留几个：太多会让搜索变慢，太少抗不住快速滚动。
@@ -25,14 +18,20 @@ public final class ScrollCaptureEngine {
     private let estimator: any ScrollOffsetEstimating
     private let minimumConfidence: Float
     private var anchors: [Anchor] = []
+    private var upperPosition: CGFloat = 0
+    private var lowerPosition: CGFloat = 0
+
+    /// 输出图以左下为原点时，首帧上的标注应向上平移的像素数。
+    public var firstFrameOriginYPx: CGFloat {
+        lowerPosition - CGFloat(trimmedBottom ? stickyBottomPx : 0)
+    }
 
     /// 最近一次成功估计，仅供实机排查取证。
     public private(set) var lastEstimate: ScrollOffsetEstimate?
     /// 连续配准失败的帧数。上层据此提示"滚动太快"，但不会因此中断会话。
     public private(set) var consecutiveMisses = 0
     /// 固定头/固定尾的条带高度：它是页面属性，不是单帧属性。
-    /// 单帧检测经常失手（顶部边框、悬停高亮会让边缘几行对不上），
-    /// 所以按「整场取观测到的最大值」处理——只要有一帧测准，之后就一直生效。
+    /// 首帧裁定边界后固定切片位置，避免后续帧的空白行改变拼接坐标。
     public private(set) var stickyTopPx = 0
     public private(set) var stickyBottomPx = 0
     /// 首帧里的固定条带只在拼第一帧之前裁掉一次；之后再裁就会切到真实内容。
@@ -59,7 +58,9 @@ public final class ScrollCaptureEngine {
 
     @discardableResult
     public func start(first: CGImage) -> ScrollStitchState {
-        anchors = [Anchor(frame: first, offsetFromBottom: 0)]
+        anchors = [Anchor(frame: first, position: 0)]
+        upperPosition = 0
+        lowerPosition = 0
         consecutiveMisses = 0
         lastEstimate = nil
         stickyTopPx = 0
@@ -70,7 +71,7 @@ public final class ScrollCaptureEngine {
     }
 
     @discardableResult
-    public func consume(frame: CGImage) -> ScrollStitchState? {
+    public func consume(frame: CGImage, isFinal: Bool = false) -> ScrollStitchState? {
         guard !anchors.isEmpty else { return start(first: frame) }
         guard let match = matchAnchor(for: frame) else {
             consecutiveMisses += 1
@@ -82,10 +83,12 @@ public final class ScrollCaptureEngine {
 
         updateStickyBands(from: match.estimate, frameHeight: frame.height)
         applyPendingTrims()
-        let total = match.anchor.offsetFromBottom + match.estimate.offsetPx
-        // 静止帧：位置没变，只记锚点，不动长图。
-        if abs(total) <= stitcher.deadZonePx {
-            appendAnchor(frame, offsetFromBottom: total)
+        let position = match.anchor.position + match.estimate.offsetPx
+        let covered = min(lowerPosition, max(upperPosition, position))
+        let extensionPx = position - covered
+        let smallMotion = abs(extensionPx) <= stitcher.deadZonePx
+        if smallMotion && !(isFinal && confirmsSmallMotion(frame, from: covered, offset: extensionPx)) {
+            appendAnchor(frame, position: position)
             return ScrollStitchState(
                 frameCount: stitcher.frameCount,
                 changed: false,
@@ -93,19 +96,30 @@ public final class ScrollCaptureEngine {
             )
         }
 
+        let previousHeight = stitcher.pixelSize.height
         let state = stitcher.ingest(
             frame: frame,
-            offsetPx: total,
+            offsetPx: extensionPx,
             stickyBottomPx: stickyBottomPx,
-            stickyTopPx: stickyTopPx
+            stickyTopPx: stickyTopPx,
+            overlapInsetPx: match.estimate.overlapInsetPx,
+            confirmedSmallMotion: smallMotion
         )
         if state?.changed == true {
-            // 这一帧成了新的长图底部，所有历史锚点相对它的位移都要归零重算，直接丢掉更简单。
-            anchors = [Anchor(frame: frame, offsetFromBottom: 0)]
+            let added = stitcher.pixelSize.height - previousHeight
+            if extensionPx > 0 { lowerPosition += added } else { upperPosition -= added }
+            anchors = [Anchor(frame: frame, position: position)]
         } else {
-            appendAnchor(frame, offsetFromBottom: total)
+            appendAnchor(frame, position: position)
         }
         return state
+    }
+
+    /// 结束时对照已拼接边界帧，避免将静止或弱匹配的噪声当成最后几行。
+    private func confirmsSmallMotion(_ frame: CGImage, from edge: CGFloat, offset: CGFloat) -> Bool {
+        guard offset != 0, let anchor = anchors.first(where: { $0.position == edge }),
+              let estimate = estimator.estimate(current: frame, previous: anchor.frame) else { return false }
+        return estimate.offsetPx == offset && estimate.confidence >= max(0.9, minimumConfidence)
     }
 
     /// 从最近的锚点往回找：最近的先用常规窗口（快、严格），失败再放宽；
@@ -142,7 +156,7 @@ public final class ScrollCaptureEngine {
 
     /// 只采信「画面确实动过」的观测，并且排除顶到上限的无效值（那是"整帧没动"的表现）。
     private func updateStickyBands(from estimate: ScrollOffsetEstimate, frameHeight: Int) {
-        guard abs(estimate.offsetPx) > stitcher.deadZonePx else { return }
+        guard stitcher.frameCount == 1, abs(estimate.offsetPx) > stitcher.deadZonePx else { return }
         let plausibleMaximum = frameHeight / 4
         if estimate.stickyTopPx > stickyTopPx, estimate.stickyTopPx <= plausibleMaximum {
             stickyTopPx = estimate.stickyTopPx
@@ -152,9 +166,9 @@ public final class ScrollCaptureEngine {
         }
     }
 
-    private func appendAnchor(_ frame: CGImage, offsetFromBottom: CGFloat) {
-        anchors.removeAll { $0.offsetFromBottom == offsetFromBottom }
-        anchors.append(Anchor(frame: frame, offsetFromBottom: offsetFromBottom))
+    private func appendAnchor(_ frame: CGImage, position: CGFloat) {
+        anchors.removeAll { $0.position == position }
+        anchors.append(Anchor(frame: frame, position: position))
         if anchors.count > Self.maximumAnchors {
             anchors.removeFirst(anchors.count - Self.maximumAnchors)
         }

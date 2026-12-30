@@ -95,6 +95,95 @@ struct ScrollOffsetEstimatorTests {
         #expect(actualBytes == expectedBytes)
     }
 
+    @Test func fadedViewportEdgesDoNotLeaveBandsInEitherDirection() throws {
+        let width = 260
+        let height = 400
+        let pixels = makePagePixels(width: width, height: 760, seed: 311)
+        func viewport(at offset: Int) -> CGImage {
+            let start = offset * width * 4
+            var slice = Array(pixels[start..<(start + height * width * 4)])
+            for y in 0..<height {
+                let top = offset > 0 ? y : height
+                let bottom = offset < 360 ? height - y - 1 : height
+                let distance = min(top, bottom)
+                guard distance < 36 else { continue }
+                for x in 0..<width {
+                    let index = (y * width + x) * 4
+                    for c in 0..<3 {
+                        slice[index + c] = UInt8((Int(slice[index + c]) * distance + 24 * (36 - distance)) / 36)
+                    }
+                }
+            }
+            return makeImage(width: width, height: height, pixels: slice)
+        }
+        let expected = makeImage(width: width, height: 760, pixels: pixels)
+        let bytes = try #require(PixelBuffer.srgbBytes(expected, width: width, height: 760))
+        for offsets in [[0, 90, 180, 270, 360], [360, 270, 180, 90, 0], [180, 270, 360, 270, 180, 90, 0]] {
+            let engine = ScrollCaptureEngine()
+            engine.start(first: viewport(at: offsets[0]))
+            for offset in offsets.dropFirst() {
+                try #require(engine.consume(frame: viewport(at: offset)) != nil)
+            }
+            let output = try #require(engine.image)
+            try #require(output.height == 760)
+            let actual = try #require(PixelBuffer.srgbBytes(output, width: width, height: 760))
+            #expect(actual == bytes)
+        }
+    }
+
+    @Test func blankMarginsAreNotFixedToolbars() throws {
+        let width = 240
+        let height = 400
+        var pixels = makePagePixels(width: width, height: 480, seed: 5)
+        for origin in [0, 80, 384, 464] {
+            let start = origin * width * 4
+            for index in stride(from: start, to: start + width * 16 * 4, by: 4) {
+                for c in 0..<3 { pixels[index + c] = 24 }
+            }
+        }
+        let page = makeImage(width: width, height: 480, pixels: pixels)
+        let engine = ScrollCaptureEngine()
+        engine.start(first: frame(page, offset: 0, height: height))
+        engine.consume(frame: frame(page, offset: 80, height: height))
+        #expect(engine.stickyTopPx == 0)
+        #expect(engine.stickyBottomPx == 0)
+        #expect(engine.image?.height == 480)
+    }
+
+    @Test func reversingDirectionAddsOnlyRowsBeyondBothCapturedEdges() throws {
+        let page = makePage(width: 320, height: 900, seed: 7)
+        let engine = ScrollCaptureEngine()
+        engine.start(first: frame(page, offset: 120, height: 400))
+        for offset in [180, 240, 180, 120, 60, 120, 240, 300] {
+            engine.consume(frame: frame(page, offset: offset, height: 400))
+        }
+        let result = try #require(engine.image)
+        #expect(result.height == 640)
+        #expect(engine.firstFrameOriginYPx == 180)
+        let expected = frame(page, offset: 60, height: 640)
+        let actualBytes = try #require(PixelBuffer.srgbBytes(result, width: 320, height: 640))
+        let expectedBytes = try #require(PixelBuffer.srgbBytes(expected, width: 320, height: 640))
+        #expect(actualBytes == expectedBytes)
+    }
+
+    @Test func finalFrameRecoversConfirmedSmallMotionWithoutRepeatingStaticRows() throws {
+        let page = makePage(width: 320, height: 900, seed: 7)
+        for direction in [-1, 1] {
+            let engine = ScrollCaptureEngine()
+            engine.start(first: frame(page, offset: 120, height: 400))
+            let last = frame(page, offset: 120 + direction * 2, height: 400)
+            #expect(engine.consume(frame: last)?.changed == false)
+            #expect(engine.consume(frame: last, isFinal: true)?.changed == true)
+            #expect(engine.consume(frame: last, isFinal: true)?.changed == false)
+            let result = try #require(engine.image)
+            let expected = frame(page, offset: direction > 0 ? 120 : 118, height: 402)
+            #expect(result.height == expected.height)
+            let actualBytes = try #require(PixelBuffer.srgbBytes(result, width: 320, height: 402))
+            let expectedBytes = try #require(PixelBuffer.srgbBytes(expected, width: 320, height: 402))
+            #expect(actualBytes == expectedBytes)
+        }
+    }
+
     /// 两帧内容无关：不能硬凑出一个位移。
     @Test func rejectsUnrelatedFrames() {
         let a = makePage(width: 320, height: 400, seed: 11)

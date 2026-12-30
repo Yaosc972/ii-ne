@@ -1004,7 +1004,7 @@ final class PinHarness {
         }
         let titles = menu.items.map(\.title)
         let expected = [
-            "复制图像", "图像另存为…", "窗口阴影", "缩放", "图像处理",
+            "提取文字", "翻译", "复制图像", "图像另存为…", "窗口阴影", "缩放", "图像处理",
             "裁剪", "粘贴", "移动到分组", "关闭", "销毁",
         ]
         let missing = expected.filter { !titles.contains($0) }
@@ -1021,6 +1021,19 @@ final class PinHarness {
             return
         }
         pass("PIN-MENU", "右键菜单 \(titles.count) 项，图像处理子菜单四项齐全")
+        var recognitionModes: [Bool] = []
+        window.onRecognize = { [weak window] image, _, translate, parent in
+            guard parent === window, image.width == 40, image.height == 30 else { return }
+            recognitionModes.append(translate)
+        }
+        for title in ["提取文字", "翻译"] {
+            menu.performActionForItem(at: menu.indexOfItem(withTitle: title))
+        }
+        if recognitionModes == [false, true], (view as? PinContentView)?.isAnnotating == false {
+            pass("PIN-RECOGNITION", "小贴图直接提取文字和翻译，使用原图尺寸并保留当前模式")
+        } else {
+            fail("PIN-RECOGNITION", "右键操作未传递正确的图片或工作台模式")
+        }
         window.close()
     }
 
@@ -1096,6 +1109,18 @@ final class PinHarness {
             return
         }
         view.keyDown(with: cropKey)
+        if let content = view as? PinContentView,
+           let editKey = keyEvent(keyCode: 14, characters: "e", modifiers: .command, window: window) {
+            content.keyDown(with: editKey)
+            dragAnnotation(content, window: window, from: CGPoint(x: 8, y: 8), to: CGPoint(x: 30, y: 20))
+            if content.annotations.count == 1, window.frame == before {
+                pass("PIN-CROP-EDIT", "裁剪中切换到标注，首次拖动绘制矩形")
+            } else {
+                fail("PIN-CROP-EDIT", "裁剪手势拦截了标注")
+            }
+            content.setAnnotateMode(false, discardingAnnotations: true)
+            view.keyDown(with: cropKey)
+        }
         pump(0.05)
         view.mouseDown(with: down)
         view.mouseDragged(with: drag)

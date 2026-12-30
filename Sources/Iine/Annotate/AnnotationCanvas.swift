@@ -329,11 +329,6 @@ final class AnnotationCanvas: NSView {
             erase(from: point, to: point)
             return
         }
-        if tool == .text {
-            gestureBefore = nil
-            beginText(at: point, editing: nil)
-            return
-        }
         if tool == .serial {
             let annotation = Annotation(shape: .serial(value: nextSerial, center: point, radius: currentStyle.pen.serialRadius), style: currentStyle)
             annotations.append(annotation)
@@ -345,7 +340,8 @@ final class AnnotationCanvas: NSView {
             changed()
             return
         }
-        if let hit = hitAnnotation(at: point), tool == nil || selectedIDs.contains(hit.id) {
+        if let hit = hitAnnotation(at: point),
+           tool == nil || selectedIDs.contains(hit.id) || (tool == .text && hit.shape.kind == .text) {
             var ids = selectedIDs
             if modifiers.contains(.shift) {
                 if ids.contains(hit.id) { ids.remove(hit.id) } else { ids.insert(hit.id) }
@@ -355,6 +351,11 @@ final class AnnotationCanvas: NSView {
             setSelection(ids)
             let originals = annotations.filter { ids.contains($0.id) }
             interaction = .moving(start: point, originals: originals, clone: modifiers.contains(.control))
+            return
+        }
+        if tool == .text {
+            gestureBefore = nil
+            beginText(at: point, editing: nil)
             return
         }
         if tool == nil {
@@ -389,7 +390,10 @@ final class AnnotationCanvas: NSView {
             draft = Annotation(shape: .polyline((polylinePoints ?? []) + [point]), style: currentStyle)
         case .moving(let start, let originals, let clone):
             let delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
-            guard hypot(delta.x, delta.y) >= 1 else { return }
+            guard hypot(delta.x, delta.y) >= 1 else {
+                if !clone, annotations != gestureBefore?.annotations { move(originals, by: .zero) }
+                return
+            }
             if clone {
                 let copies = originals.map { Annotation(shape: $0.shape, style: $0.style) }
                 annotations.append(contentsOf: copies)
@@ -707,9 +711,10 @@ final class AnnotationCanvas: NSView {
             width: max(120, canvasSize.width - edit.origin.x), height: editorHeight)
         let viewRect = logicalRect.applying(displayTransform)
         let editor = CanvasTextView(frame: viewRect)
-        editor.drawsBackground = true
-        editor.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94)
+        editor.drawsBackground = false
+        editor.backgroundColor = .clear
         editor.isRichText = false
+        editor.allowsUndo = true
         editor.textContainerInset = .zero
         editor.textContainer?.lineFragmentPadding = 0
         editor.textContainer?.widthTracksTextView = false
@@ -721,8 +726,9 @@ final class AnnotationCanvas: NSView {
         editor.isContinuousSpellCheckingEnabled = false
         editor.isGrammarCheckingEnabled = false
         editor.font = .systemFont(ofSize: edit.fontSize * max(0.1, hypot(displayTransform.a, displayTransform.b)))
-        editor.textColor = NSColor(cgColor: edit.style.color.cgColor)
-        editor.insertionPointColor = .labelColor
+        let textColor = NSColor(cgColor: edit.style.color.cgColor) ?? .labelColor
+        editor.textColor = textColor
+        editor.insertionPointColor = textColor.withAlphaComponent(1)
         editor.string = text
         editor.delegate = self
         editor.onCommit = { [weak self] in self?.commitText() }

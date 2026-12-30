@@ -145,8 +145,8 @@ struct CaptureHistoryStoreTests {
         let store = CaptureHistoryStore(directory: directory, limit: 5)
         let region = CaptureRegion(
             displayID: 1,
-            rect: CGRect(x: 120, y: 60, width: 400, height: 300),
-            displayBounds: CGRect(x: 0, y: 0, width: 1470, height: 956)
+            rect: CGRect(x: 1590, y: -64, width: 400, height: 300),
+            displayBounds: CGRect(x: 1470, y: -124, width: 1920, height: 1080)
         )
         let entry = CaptureHistoryEntry(
             image: try makeImage(width: 800, height: 600),

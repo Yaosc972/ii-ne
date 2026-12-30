@@ -3,6 +3,17 @@ import Testing
 @testable import IineCore
 
 struct TranslationProviderTests {
+    @Test func inlineResponseMustPreserveEveryRegion() throws {
+        let response = "[\"这是第一行\",\"另一列\"]"
+        #expect(try DeepSeekTranslationProvider.parseBlocks(response, expectedCount: 2) == ["这是第一行", "另一列"])
+        #expect(throws: TranslationError.self) {
+            try DeepSeekTranslationProvider.parseBlocks(response, expectedCount: 3)
+        }
+        #expect(throws: TranslationError.self) {
+            try DeepSeekTranslationProvider.parseBlocks("[\"正确\",\"  \"]", expectedCount: 2)
+        }
+    }
+
     @Test func invalidEndpointNeverLoadsCredentialsOrUsesDefaultService() async {
         for endpoint in ["", "not-a-url", "file:///tmp/data", "https://", "://invalid"] {
             var readCredential = false
@@ -44,7 +55,7 @@ struct TranslationProviderTests {
         #expect(request.url == endpoint)
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
-        #expect(request.timeoutInterval == 20)
+        #expect(request.timeoutInterval == 60)
     }
 
     @Test func requestBodyFollowsOpenAICompatShape() throws {
@@ -88,16 +99,25 @@ struct TranslationProviderTests {
         #expect(content == "早上好")
     }
 
+    @Test func structuredContentOnlyIncludesVisibleText() throws {
+        let payload = #"{"choices":[{"message":{"content":[{"type":"text","text":"早"},{"type":"reasoning","text":"ignored"},{"type":"output_text","text":"上好"}]}}]}"#
+        #expect(try DeepSeekTranslationProvider.parseResponse(Data(payload.utf8)) == "早上好")
+        let partial = #"{"choices":[{"message":{"content":"部分"},"finish_reason":"length"}]}"#
+        #expect(throws: TranslationError.badResponse("结果超出模型长度限制，请缩短原文后重试")) {
+            try DeepSeekTranslationProvider.parseResponse(Data(partial.utf8))
+        }
+    }
+
     @Test func parseResponseRejectsMissingFields() {
         for payload in ["{}", "{\"choices\":[]}", "{\"choices\":[{\"message\":{}}]}"] {
-            #expect(throws: TranslationError.badResponse(payload)) {
+            #expect(throws: TranslationError.self) {
                 try DeepSeekTranslationProvider.parseResponse(Data(payload.utf8))
             }
         }
     }
 
     @Test func parseResponseRejectsNonJSON() {
-        #expect(throws: TranslationError.badResponse("not json")) {
+        #expect(throws: TranslationError.badResponse("请检查接口地址是否支持 Chat Completions")) {
             try DeepSeekTranslationProvider.parseResponse(Data("not json".utf8))
         }
     }
@@ -148,6 +168,7 @@ struct TranslationProviderTests {
 
     @Test func autoTargetFlipsBySourceLanguage() {
         #expect(TranslationTargetResolver.resolve(.auto, text: "这是一段中文说明") == "en")
+        #expect(TranslationTargetResolver.resolve(.auto, text: "VS Code 升级失败") == "en")
         #expect(TranslationTargetResolver.resolve(.auto, text: "hello world") == "zh")
         #expect(TranslationTargetResolver.resolve(.auto, text: "12345") == "zh")
     }

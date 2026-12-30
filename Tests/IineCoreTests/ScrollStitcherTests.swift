@@ -148,6 +148,20 @@ struct ScrollStitcherTests {
         #expect(state?.reachedLimit == true)
     }
 
+    @Test func capacityCutoffRetainsRowsAdjacentToTheSeam() throws {
+        for shift in [40, -40] {
+            let stitcher = ScrollStitcher(maxHeightPx: 120)
+            stitcher.start(first: makeImage(width: 20, height: 100) { UInt8(80 + $0) })
+            let frame = makeImage(width: 20, height: 100) { UInt8(80 + shift + $0) }
+            stitcher.ingest(frame: frame, offsetPx: CGFloat(shift))
+            let output = try #require(stitcher.image)
+            let first = shift > 0 ? 80 : 60
+            for row in 0..<output.height {
+                #expect(pixel(output, x: 0, y: row) == UInt8(first + row))
+            }
+        }
+    }
+
     @Test func widthMismatchIgnored() {
         let stitcher = ScrollStitcher()
         stitcher.start(first: makeImage(width: 20, height: 100) { UInt8($0) })

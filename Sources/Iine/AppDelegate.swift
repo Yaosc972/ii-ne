@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = Self.editingMenu()
         // 设置里开着 UI 元素检测但还没授权时，启动就请求一次；
         // 不请求的话「辅助功能」列表里根本没有本应用，用户无从勾选。
         if settingsStore.load().detectUIElements, !UIElementDetector.isTrusted {
@@ -109,13 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         snipController.onOpenSettings = { [weak self] parent in
-            guard let self else { return }
-            self.showSettings()
-            self.settingsWindowController?.selectSection(.translation)
-            if let parent, let settingsWindow = self.settingsWindowController?.window {
-                settingsWindow.level = NSWindow.Level(rawValue: parent.level.rawValue + 1)
-                settingsWindow.makeKeyAndOrderFront(nil)
-            }
+            self?.showSettings(relativeTo: parent)
         }
         print("\(AppInfo.displayName) launched")
         settings = settingsStore.load()
@@ -157,7 +152,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    private func showSettings() {
+    // 菜单栏应用未加载 MainMenu.xib，原生文本框的标准快捷键需要编辑菜单分派。
+    static func editingMenu() -> NSMenu {
+        let main = NSMenu()
+        main.addItem(withTitle: AppInfo.displayName, action: nil, keyEquivalent: "").submenu = NSMenu()
+        let edit = NSMenu(title: "编辑")
+        main.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        return main
+    }
+
+    private func showSettings(relativeTo parent: NSWindow? = nil) {
         if settingsWindowController == nil {
             let controller = SettingsWindowController(
                 store: settingsStore,
@@ -177,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             settingsWindowController = controller
         }
-        settingsWindowController?.show()
+        settingsWindowController?.show(relativeTo: parent)
         // 重新注册一次，把启动时和本次打开之间的占用状态画到对应行。
         registerHotkeys()
     }

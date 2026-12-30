@@ -239,12 +239,23 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         fatalError("init(coder:) 未使用")
     }
 
-    func show() {
-        if selectedSection == .translation { refreshCredentialStatus() }
-        window?.level = .normal
+    func show(relativeTo parent: NSWindow? = nil) {
+        guard let window else { return }
+        window.parent?.removeChildWindow(window)
+        if let parent {
+            selectSection(.translation)
+            window.level = NSWindow.Level(rawValue: parent.level.rawValue + 1)
+            parent.addChildWindow(window, ordered: .above)
+            let frame = parent.screen?.visibleFrame ?? parent.frame
+            window.setFrameOrigin(NSPoint(x: frame.midX - window.frame.width / 2,
+                                          y: frame.midY - window.frame.height / 2))
+        } else {
+            if selectedSection == .translation { refreshCredentialStatus() }
+            window.level = .normal
+            window.center()
+        }
         showWindow(nil)
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -431,7 +442,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         pin(diagramContent, inside: diagram, inset: 16)
         for item in [top, screenLabel, bottom] { item.widthAnchor.constraint(equalTo: diagramContent.widthAnchor).isActive = true }
         return page([
-            settingRow("启用触发角", detail: "鼠标停留在所选角落后，自动开始截图", control: hotCornerCheckbox),
+            settingRow("启用触发角", detail: "鼠标停留在所选角落后截图，屏幕交界处除外", control: hotCornerCheckbox),
             diagram,
             settingRow("停留时间", detail: "短暂经过角落时不会触发", control: row([dwellInput, label("毫秒", secondary: true)])),
         ])
@@ -907,6 +918,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     func windowWillClose(_ notification: Notification) {
         window?.makeFirstResponder(nil)
         stopRecording()
+        if let window, let parent = window.parent {
+            parent.removeChildWindow(window)
+            window.level = .normal
+            if parent.isVisible, NSApp.isActive { parent.makeKeyAndOrderFront(nil) }
+        }
     }
 }
 

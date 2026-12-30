@@ -18,6 +18,15 @@ struct TranslationCredentialStoreTests {
         #expect(keychain.store.status() == .unavailable)
     }
 
+    @Test func failedKeychainAccessDoesNotReportMissingCredential() throws {
+        let keychain = MemoryKeychain()
+        #expect(try keychain.store.loadForRequest() == nil)
+        for service in [LegacyBrandMigration.credentialService, TranslationCredentialStore.service] {
+            keychain.unavailableServices = [service]
+            #expect(throws: TranslationError.self) { try keychain.store.loadForRequest() }
+        }
+    }
+
     @Test func newCredentialTakesPrecedenceWithoutReadingLegacy() {
         let keychain = MemoryKeychain()
         keychain.values = [TranslationCredentialStore.service: "current-key", LegacyBrandMigration.credentialService: "old-key"]

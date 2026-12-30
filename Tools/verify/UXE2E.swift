@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 import IineCore
 
@@ -335,6 +336,20 @@ private final class UXHarness {
         click(canvas, at: CGPoint(x: 160, y: 220))
         let editor = try require(descendants(canvas, as: NSTextView.self).first, "文字工具未打开输入框")
         editor.insertText("中文标注", replacementRange: NSRange(location: 0, length: 0))
+        func command(_ character: String, code: UInt16) throws {
+            let event = try require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: character,
+                charactersIgnoringModifiers: character, isARepeat: false, keyCode: code), "无法构造编辑菜单事件")
+            NSApp.sendEvent(event)
+        }
+        check(window.isKeyWindow && window.firstResponder === editor, "TEXT 编辑器有键盘焦点，应用激活状态 \(NSApp.isActive)")
+        try command("a", code: 0)
+        check(editor.selectedRange() == NSRange(location: 0, length: 4), "TEXT 全选只作用于正在输入的文字")
+        editor.breakUndoCoalescing()
+        editor.undoManager?.removeAllActions()
+        editor.insertText("临时文字", replacementRange: editor.selectedRange())
+        try command("z", code: 6)
+        check(editor.string == "中文标注" && canvas.annotations.isEmpty, "TEXT 撤销只恢复文字输入")
         key(editor, code: 36, text: "\r", modifiers: .command)
         let original = try require(canvas.annotations.first, "文字没有提交")
         guard case .text(let value, _, _, _) = original.shape else { throw Missing(description: "输出不是文字标注") }
@@ -368,6 +383,9 @@ private final class UXHarness {
         click(view, at: CGPoint(x: 250, y: view.selectionRect.maxY - 12))
         let editor = try require(descendants(canvas, as: NSTextView.self).first, "贴边文字输入框未出现")
         editor.insertText("贴边旋转", replacementRange: NSRange(location: 0, length: 0))
+        let preview = try render(editor, name: "text-editing")
+        let blank = try require(preview.colorAt(x: preview.pixelsWide - 8, y: preview.pixelsHigh / 2), "无法读取输入框空白区")
+        check(blank.alphaComponent == 0, "TEXT 输入时文字右侧保持透明")
         key(editor, code: 36, text: "\r", modifiers: .command)
         let original = try require(view.annotations.first, "贴边文字未提交")
         let geometry = try require(original.shape.textGeometry, "贴边文字几何缺失")
@@ -426,6 +444,32 @@ private final class UXHarness {
               "RECOGNITION 显式重新框选才清空原选区")
         check(reselectCount == 1 && reselectPanel.window?.isVisible == false,
               "RECOGNITION 重新框选关闭面板并执行一次回调")
+    }
+
+    private func historyEditingContext() throws {
+        let bounds = CGRect(x: 1470, y: -124, width: 1000, height: 740)
+        let shot = DisplayShot(displayID: 9995, image: image(), bounds: bounds, scale: 1)
+        let region = CaptureRegion(displayID: shot.displayID,
+            rect: CGRect(x: 1570, y: -24, width: 400, height: 300), displayBounds: bounds)
+        let entry = CaptureHistoryEntry(image: image(width: 400, height: 300), displaySize: region.rect.size,
+            region: region, fullFrame: image())
+        let view = OverlayView(shot: shot, history: [entry])
+        let window = host(view, size: bounds.size)
+        defer { window.close() }
+        drag(view, from: CGPoint(x: 60, y: 180), to: CGPoint(x: 900, y: 670))
+        let toolbar = try require(descendants(view, as: AnnotateToolbar.self).first, "截图工具栏缺失")
+        try chooseTool(toolbar, .arrow)
+        drag(view, from: CGPoint(x: 165, y: 280), to: CGPoint(x: 300, y: 420))
+        let selection = view.selectionRect
+        let items = view.annotations
+        key(view, code: 47, text: ".")
+        check(view.selectionRect == CGRect(x: 100, y: 340, width: 400, height: 300) && view.annotations.isEmpty,
+              "HISTORY 副屏按原区域回放，当前标注隔离")
+        key(view, code: 43, text: ",")
+        check(view.selectionRect == selection && items.count == 1 && view.annotations == items,
+              "HISTORY 翻回实时画面恢复选区和标注")
+        toolbar.undoButton.performClick(nil)
+        check(view.annotations.isEmpty, "HISTORY 回到实时画面仍能撤销")
     }
 
     private func editableHistoryReplay() async throws {
@@ -679,7 +723,80 @@ private final class UXHarness {
         return predicate()
     }
 
+    private struct InlineFixture: TranslationProvider {
+        func translate(_ text: String, to targetLanguage: String) async throws -> String {
+            switch text {
+            case "Account settings": return "账户设置"
+            case "Manage your notifications": return "管理通知"
+            default: throw TranslationError.badResponse("未知样本")
+            }
+        }
+    }
+
+    private func inlineTranslation() async throws {
+        let rect = CGRect(x: 125, y: 190, width: 750, height: 360)
+        let frame = CGRect(x: 0, y: 0, width: 1000, height: 740)
+        let ctx = try require(CGContext(data: nil, width: 1000, height: 740, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), "测试图创建失败")
+        ctx.setFillColor(CGColor(gray: 0.97, alpha: 1))
+        ctx.fill(frame)
+        ctx.setFillColor(CGColor(gray: 0.13, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: rect.midY))
+        let blocks = [RecognizedTextBlock(text: "Account settings", bounds: CGRect(x: 0.08, y: 0.69, width: 0.35, height: 0.1), confidence: 1),
+                      RecognizedTextBlock(text: "Manage your notifications", bounds: CGRect(x: 0.08, y: 0.19, width: 0.49, height: 0.1), confidence: 1)]
+        for (index, block) in blocks.enumerated() {
+            let baseline = CGPoint(x: rect.minX + block.bounds.minX * rect.width, y: rect.minY + block.bounds.minY * rect.height + 8)
+            let foreground = CGColor(gray: index == 0 ? 0.08 : 1, alpha: 1)
+            let line = TextMetrics.multiline(block.text, fontSize: 25, origin: baseline, foreground: foreground).lines[0]
+            ctx.textPosition = line.baseline
+            CTLineDraw(line.line, ctx)
+        }
+        let base = try require(ctx.makeImage(), "测试图生成失败")
+        let view = OverlayView(shot: DisplayShot(displayID: 9900, image: base, bounds: frame, scale: 1))
+        let window = host(view, size: frame.size)
+        defer { window.close() }
+        view.applyInitialSelection(rect)
+        let crop = RectMath.imageRect(fromViewRect: rect, viewHeight: frame.height, scale: 1)
+        let image = try require(base.cropping(to: crop), "选区裁剪失败")
+        let toolbar = try require(descendants(view, as: AnnotateToolbar.self).first, "工具栏缺失")
+        try chooseTool(toolbar, .arrow)
+        drag(view, from: CGPoint(x: 750, y: 465), to: CGPoint(x: 580, y: 465))
+        let items = view.annotations
+        view.beginInlineTranslation(image: image, cropRectPx: crop, target: .zh, provider: InlineFixture(),
+                                    recognize: { _ in TextRecognitionResult(blocks: blocks) })
+        let bar = try require(descendants(view, as: InlineTranslationBar.self).first, "原位翻译控件缺失")
+        guard await waitUntil({ bar.mode.selectedSegment == 1 }) else { throw Missing(description: "原位翻译未完成") }
+        let sharesStyleRow = bar.frame.width <= toolbar.availableStyleRowWidth && bar.frame.maxY <= toolbar.frame.maxY - 48
+        check(window.childWindows?.isEmpty != false && (sharesStyleRow || !bar.frame.intersects(toolbar.frame)), "INLINE 无独立翻译窗口，译文操作栏避开标注栏")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let preview = try render(view, name: "inline-translated")
+        toolbar.translateButton.performClick(nil)
+        let original = try render(view, name: "inline-source")
+        check(bar.mode.selectedSegment == 0 && preview.tiffRepresentation != original.tiffRepresentation, "INLINE 点击翻译图标可对照原文")
+        bar.mode.selectedSegment = 1
+        _ = bar.mode.sendAction(bar.mode.action, to: bar.mode.target)
+        check(view.annotations == items && items.count == 1, "INLINE 对照译文保留标注")
+        key(view, code: 53)
+        check(bar.superview == nil && view.selectionRect == rect && view.annotations == items, "INLINE Esc 返回当前选区")
+        view.beginInlineTranslation(image: image, cropRectPx: crop, target: .zh, provider: InlineFixture(),
+            recognize: { _ in
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                return TextRecognitionResult(blocks: blocks)
+            })
+        view.reselectRegion()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        check(view.selectionRect.isEmpty && descendants(view, as: InlineTranslationBar.self).isEmpty, "INLINE 重新框选阻止迟到结果覆盖")
+    }
+
     private func recognition() async throws {
+        func sendKey(_ window: NSWindow, code: UInt16, text: String, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text,
+                isARepeat: false, keyCode: code), "无法构造工作台按键")
+            window.sendEvent(event)
+        }
+
         let image = image(width: 600, height: 120)
         let recognized = TextRecognitionResult(blocks: [RecognizedTextBlock(text: "Hello world",
             bounds: CGRect(x: 0.1, y: 0.2, width: 0.7, height: 0.4), confidence: 0.98)])
@@ -719,10 +836,17 @@ private final class UXHarness {
               "RECOGNITION 通过按钮重译编辑后的原文")
         check(requests.last == "Edited text", "RECOGNITION 服务收到用户修正后的原文")
         try render(content, name: "recognition")
-        try button(content, title: "翻译").performClick(nil)
+        let window = try require(panel.window, "工作台窗口缺失")
+        panel.startRecognition()
+        try sendKey(window, code: 53, text: "\u{1b}")
+        check(panel.phase == .cancelled && panel.sourceTextView.string == "Edited text"
+                && panel.translatedTextView.string == "译文 Edited text" && window.isVisible,
+              "RECOGNITION Esc 取消重新识别并保留修正原文与译文")
+        try sendKey(window, code: 36, text: "\r", modifiers: .command)
         guard await waitUntil({ requests.count == 3 && !replies.isEmpty }) else {
-            throw Missing(description: "关闭测试的翻译请求未启动")
+            throw Missing(description: "⌘Enter 未发起重译")
         }
+        check(requests.last == "Edited text", "RECOGNITION ⌘Enter 从保留的原文重试")
         panel.close()
         replies.removeFirst().resume(returning: "late response after close")
         guard await waitUntil({ completedResponses == 3 }) else { throw Missing(description: "关闭后的请求未返回") }
@@ -742,6 +866,16 @@ private final class UXHarness {
         try? await Task.sleep(nanoseconds: 160_000_000)
         check(cancelled.phase == .cancelled && cancelled.sourceTextView.string.isEmpty && requests.count == previous,
               "RECOGNITION 取消OCR后不更新原文也不发起翻译")
+        let cancelledWindow = try require(cancelled.window, "取消测试窗口缺失")
+        try sendKey(cancelledWindow, code: 53, text: "\u{1b}")
+        check(!cancelledWindow.isVisible, "RECOGNITION 空闲时 Esc 返回编辑")
+
+        let stopped = RecognitionResultWindow(image: image, scale: 1, mode: .translation, target: .auto,
+            translator: { _, _ in throw CancellationError() }, recognizer: { _ in recognized })
+        defer { stopped.close() }
+        stopped.show(relativeTo: nil)
+        check(await waitUntil { stopped.phase == .cancelled && stopped.sourceTextView.isEditable },
+              "RECOGNITION 服务取消后退出等待，可再次编辑")
     }
 
     private func resolvedColor(_ color: NSColor, for view: NSView) throws -> NSColor {
@@ -840,6 +974,12 @@ private final class UXHarness {
               && !copySource.isEnabled && !copyTranslation.isEnabled && !translate.isEnabled,
               "WORKBENCH 识别期间明确禁用无效操作")
         try render(content, name: "recognition-loading")
+        let modes = try require(descendants(content, as: AppModeControl.self).first, "工作台模式入口缺失")
+        modes.selectedSegment = RecognitionResultWindow.Mode.text.rawValue
+        modes.sendAction(modes.action, to: modes.target)
+        modes.selectedSegment = RecognitionResultWindow.Mode.translation.rawValue
+        modes.sendAction(modes.action, to: modes.target)
+        check(panel.phase == .recognizing && targets.isEmpty, "WORKBENCH 切换模式保留正在识别的截图")
         cancel.performClick(nil)
         check(panel.phase == .cancelled && retry.isEnabled && targets.isEmpty,
               "WORKBENCH 取消识别后可重试且没有启动翻译")
@@ -1264,8 +1404,8 @@ private final class UXHarness {
         copy.performClick(nil)
         check(copied && copy.bounds.width >= 28 && copy.bounds.height >= 28,
               "TOOLBAR 浅色贴图操作栏保留点击行为与可用尺寸")
-        let actions = ["缩小", "放大", "向左旋转", "向右旋转", "水平翻转", "垂直翻转", "灰度", "反色", "标注", "复制图像", "另存为", "关闭"]
-        for width: CGFloat in [180, 64] {
+        let actions = ["缩小", "放大", "向左旋转", "向右旋转", "水平翻转", "垂直翻转", "灰度", "反色", "标注", "提取文字", "翻译", "复制图像", "另存为", "关闭"]
+        for width: CGFloat in [260, 180, 64] {
             toolbar.maximumWidth = width
             window.setContentSize(NSSize(width: width, height: toolbar.intrinsicContentSize.height))
             toolbar.layoutSubtreeIfNeeded()
@@ -1334,7 +1474,10 @@ private final class UXHarness {
         test("mixedSelectionStyle", mixedSelectionStyle)
         test("textAndSelection", textAndSelection)
         test("textAtSelectionEdge", textAtSelectionEdge)
+        test("historyEditingContext", historyEditingContext)
         test("recognitionReturnToEditing", recognitionReturnToEditing)
+        do { try await inlineTranslation() }
+        catch { failures += 1; print("FAIL inlineTranslation \(error)") }
         test("drawingAndTransform", drawingAndTransform)
         test("pinEditing", pinEditing)
         test("scrollEditing", scrollEditing)
@@ -1378,7 +1521,13 @@ private struct UXE2E {
     @MainActor static func main() {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
+        application.mainMenu = AppDelegate.editingMenu()
         Task { @MainActor in
+            application.activate(ignoringOtherApps: true)
+            let deadline = Date().addingTimeInterval(2)
+            while !application.isActive && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
             let passed = await UXHarness().run()
             fflush(stdout)
             exit(passed ? 0 : 1)

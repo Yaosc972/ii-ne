@@ -90,10 +90,12 @@ public final class ScrollStitcher {
         frame: CGImage,
         offsetPx: CGFloat,
         stickyBottomPx: Int = 0,
-        stickyTopPx: Int = 0
+        stickyTopPx: Int = 0,
+        overlapInsetPx: Int = 0,
+        confirmedSmallMotion: Bool = false
     ) -> ScrollStitchState? {
         guard !strips.isEmpty else { return start(first: frame) }
-        guard frame.width == width, offsetPx.isFinite, abs(offsetPx) > deadZonePx else {
+        guard frame.width == width, offsetPx.isFinite, confirmedSmallMotion || abs(offsetPx) > deadZonePx else {
             return state(changed: false)
         }
         let allowed = capacityHeight - height
@@ -103,12 +105,19 @@ public final class ScrollStitcher {
         let available = max(0, frame.height - sticky)
         let distance = Int(min(abs(offsetPx.rounded()), CGFloat(available)))
         let take = min(distance, allowed)
-        let sourceTop = downward ? available - take : sticky
-        guard take > 0, let strip = copyStrip(frame, top: sourceTop, height: take) else {
+        guard take > 0 else { return state(changed: false) }
+        // 重叠区里的行由新帧覆盖，避开旧帧边缘的滚动渐隐。先取得完整条带再改动已拼接内容。
+        let opposite = min(max(0, downward ? stickyTopPx : stickyBottomPx), frame.height / 3)
+        let overlap = available - opposite - distance
+        let replace = max(0, min(overlapInsetPx, overlap / 2, height - 17))
+        // 剩余容量小于位移时，只能保留紧挨拼接处的行。
+        let sourceTop = downward ? available - distance - replace : sticky + distance - take
+        guard let strip = copyStrip(frame, top: sourceTop, height: take + replace),
+              replace == 0 || trim(replace, fromTop: !downward) else {
             return state(changed: false)
         }
         if downward { strips.append(strip) } else { strips.insert(strip, at: 0) }
-        height += take
+        height += strip.height
         frameCount += 1
         return state(changed: true)
     }

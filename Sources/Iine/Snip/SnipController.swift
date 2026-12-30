@@ -61,7 +61,7 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
     var latestCapture: CaptureHistoryEntry? { history.first.flatMap(renderedHistoryEntry) }
     var isActive: Bool { !windows.isEmpty }
     /// 当前待输出选区，绑定提交它的屏幕。输出请求必须带同一 displayID。
-    private var pendingRegion: PendingRegion?
+    private var pendingRegions: [CGDirectDisplayID: PendingRegion] = [:]
     private var saveJob: SaveJob?
     private var scrollController: ScrollCaptureController?
     private var scrollPreview: ScrollCapturePreview?
@@ -207,7 +207,7 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
     /// 上次选区映射到鼠标所在屏；没有历史或映射为空时提示音。
     func repeatLastRegion() {
         guard windows.isEmpty else { return }
-        guard let last = history.first?.region,
+        guard let last = history.compactMap(\.region).first(where: \.isUsable),
               let displayID = displayUnderMouse() else {
             print("[snip] 重复上次区域失败：没有历史选区")
             NSSound.beep()
@@ -290,7 +290,7 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         }
 
         shots = []
-        pendingRegion = nil
+        pendingRegions.removeAll()
         for shot in captures {
             guard let screen = NSScreen.screens.first(where: {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
@@ -354,7 +354,8 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         setCrosshair(true)
         NSApp.activate(ignoringOtherApps: true)
         // 键盘事件交给鼠标所在屏的覆盖层，多屏时 Esc / Enter 落在用户正在看的屏。
-        let keyWindow = windows.first { $0.screen?.frame.contains(mouse) == true } ?? windows.first
+        let keyWindow = overlayWindow(for: initialRegion?.displayID)
+            ?? windows.first { $0.screen?.frame.contains(mouse) == true } ?? windows.first
         keyWindow?.makeKey()
     }
 
@@ -403,11 +404,12 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         // 先复位光标：setCrosshair 依赖 windows 里的视图，清空数组后就漏掉了。
         setCrosshair(false)
         for window in windows {
+            (window.contentView as? OverlayView)?.endInlineTranslation(republish: false)
             window.orderOut(nil)
         }
         windows.removeAll()
         shots.removeAll()
-        pendingRegion = nil
+        pendingRegions.removeAll()
         sharePicker = nil
     }
 
@@ -415,7 +417,6 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
 
     /// 选区确定：按 displayID 记住选区信息，输出时再合成图像。
     func commitSelection(_ notification: Notification) {
-        pendingRegion = nil
         guard let info = notification.userInfo,
               let viewRect = info[.viewRect] as? CGRect,
               let viewHeight = info[.viewHeight] as? CGFloat,
@@ -464,7 +465,7 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         } else {
             fullFrame = nil
         }
-        pendingRegion = PendingRegion(
+        pendingRegions[displayID] = PendingRegion(
             displayID: displayID,
             viewRect: viewRect,
             sourceImage: sourceImage,
@@ -538,16 +539,13 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
 
     func handleScrollRequested(_ note: Notification) {
         guard let view = note.object as? OverlayView else { return }
-        guard let window = view.window,
-              !view.selectionRect.isEmpty,
-              let shot = shots.first(where: { $0.bounds.contains(
-                  RectMath.toGlobalPoint(
-                      viewPoint: CGPoint(x: view.selectionRect.midX, y: view.selectionRect.midY),
-                      displayBounds: $0.bounds,
-                      viewHeight: view.bounds.height
-                  )
-              ) })
-        else {
+        let shot = view.shot
+        guard scrollController == nil else {
+            view.showToolbarMessage("请先完成另一块屏幕上的滚动截图")
+            return
+        }
+        guard let window = overlayWindow(for: shot.displayID), window.contentView === view,
+              let screen = window.screen, !view.selectionRect.isEmpty else {
             view.showToolbarMessage("无法开始滚动截图")
             return
         }
@@ -570,26 +568,32 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         let controller = ScrollCaptureController(capturer: capturer, globalRect: globalRect)
         let preview = ScrollCapturePreview(
             selection: window.convertToScreen(view.selectionRect),
-            screen: window.screen ?? NSScreen.main!,
+            screen: screen,
             level: window.level
         )
         scrollPreview = preview
-        preview.onTogglePause = { [weak controller, weak preview, weak window] in
+        preview.onTogglePause = { [weak controller, weak window] in
             guard let controller, controller.canTogglePause else { return }
             if controller.isPaused {
-                window?.makeKey()
+                NSApp.activate(ignoringOtherApps: true)
+                window?.makeKeyAndOrderFront(nil)
                 controller.resume()
             } else {
                 controller.pause()
             }
         }
-        controller.onStateChange = { [weak controller, weak preview] in
+        view.onToggleScrollPause = preview.onTogglePause
+        controller.onStateChange = { [weak controller, weak preview, weak view] in
             guard let controller else { return }
             preview?.setPaused(controller.isPaused, enabled: controller.canTogglePause)
             if controller.isFinishing {
                 preview?.showMessage("正在合成长图…")
+                view?.setScrollingMessage("正在合成长图…")
             } else if controller.isPaused && !controller.canTogglePause {
                 preview?.showMessage("正在等待上一帧，可以完成或取消")
+                view?.setScrollingMessage("正在等待上一帧")
+            } else {
+                view?.setScrollingMessage(controller.isPaused ? "滚动截图已暂停" : nil)
             }
         }
         preview.onFinish = { [weak self, weak view] in
@@ -605,9 +609,14 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
             view?.updateScrollingCapture(preview: update.image, frameCount: update.frameCount, pixelSize: update.pixelSize)
             preview?.update(image: update.image, frames: update.frameCount, pixelSize: update.pixelSize)
         }
-        controller.onFinish = { [weak self, weak view] image in
+        controller.onFinish = { [weak self, weak view, weak controller] image in
+            guard let self, let controller, self.scrollController === controller else { return }
+            let delta = CGPoint(x: 0, y: controller.firstFrameOriginYPx / shot.scale)
+            let annotations = (view?.annotations ?? []).map {
+                Annotation(id: $0.id, shape: $0.shape.translated(by: delta), style: $0.style)
+            }
             view?.endScrollingCapture()
-            self?.presentScrollResult(image, scale: shot.scale)
+            self.presentScrollResult(image, scale: shot.scale, annotations: annotations, screen: screen)
         }
         controller.onLimitReached = { [weak view, weak preview] in
             // 滚动阶段工具条隐藏，上限提示画在覆盖层上。
@@ -622,8 +631,8 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
             preview?.showMessage(canResume ? "抓帧暂停，可继续重试或完成" : "正在等待上一帧，可以完成或取消")
         }
         controller.onFramesMissed = { [weak view, weak preview] in
-            view?.setScrollingMessage("滚动太快，有几帧没跟上 · 放慢一点 · Enter 完成")
-            preview?.showMessage("部分画面没跟上，请放慢滚动")
+            view?.setScrollingMessage("画面未接上，请往回滚到预览中的内容")
+            preview?.showMessage("请回滚到与预览重叠的位置")
         }
         scrollController = controller
         view.beginScrollingCapture()
@@ -647,6 +656,8 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         scrollPreview?.close()
         scrollPreview = nil
         view.endScrollingCapture()
+        NSApp.activate(ignoringOtherApps: true)
+        view.window?.makeKeyAndOrderFront(nil)
     }
 
     /// 用与滚动期间相同的方式抓首帧，保证拼图与预览同源（不含遮罩）。
@@ -669,14 +680,15 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         _ image: CGImage,
         scale: CGFloat,
         annotations: [Annotation] = [],
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        screen: NSScreen? = nil
     ) {
         cancel()
         if let existing = scrollResultWindows.first(where: { scrollHistoryStates[ObjectIdentifier($0)]?.createdAt == createdAt }) {
             existing.makeKeyAndOrderFront(nil)
             return
         }
-        let window = ScrollResultWindow(image: image, scale: scale, annotations: annotations)
+        let window = ScrollResultWindow(image: image, scale: scale, annotations: annotations, screen: screen)
         let id = ObjectIdentifier(window)
         let isSaved = history.contains { $0.createdAt == createdAt && $0.annotations == annotations && $0.editingImage != nil }
         scrollHistoryStates[id] = ScrollHistoryState(createdAt: createdAt,
@@ -815,17 +827,11 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
     }
 
     func recognizeTextPending(_ notification: Notification) {
-        showRecognition(notification, mode: .text)
-    }
-
-    private func showRecognition(_ notification: Notification, mode: RecognitionResultWindow.Mode) {
         guard let pending = validatedPending(for: notification, action: "识别文字"),
               let image = renderPendingOutput(pending, applyShadow: false) else { return }
         let parent = overlayWindow(for: pending.displayID)
-        let target = (notification.userInfo?[.translationTarget] as? String)
-            .flatMap(TranslationTarget.init(rawValue:))
-            ?? TranslationTarget(rawValue: settingsStore.load().translationTargetLanguage) ?? .auto
-        presentRecognition(image: image, scale: pending.scale, mode: mode, target: target, parent: parent)
+        let target = (parent?.contentView as? OverlayView)?.translationTarget ?? .auto
+        presentRecognition(image: image, scale: pending.scale, mode: .text, target: target, parent: parent)
     }
 
     func presentRecognition(
@@ -898,8 +904,15 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
             .showToolbarMessage("识别码已复制")
     }
 
-    func translatePendingImage(_ notification: Notification) {
-        showRecognition(notification, mode: .translation)
+    func translatePendingImage(_ notification: Notification, provider: (any TranslationProvider)? = nil) {
+        guard let pending = validatedPending(for: notification, action: "翻译"),
+              let view = overlayWindow(for: pending.displayID)?.contentView as? OverlayView else { return }
+        guard let image = renderPendingOutput(pending, applyShadow: false) else {
+            view.showToolbarMessage("无法读取选区，请重新框选")
+            return
+        }
+        view.beginInlineTranslation(image: image, cropRectPx: pending.cropRectPx, target: view.translationTarget,
+            provider: provider ?? translationProvider(for: translationConfig()))
     }
 
     /// Settings 未标 Sendable，跨线程只取翻译要用的三个值。
@@ -1260,24 +1273,15 @@ final class SnipController: NSObject, NSSharingServicePickerDelegate {
         for notification: Notification,
         action: String
     ) -> PendingRegion? {
-        guard let pending = pendingRegion else { return nil }
         guard let displayID = notification.userInfo?[.displayID] as? UInt32,
-              displayID == pending.displayID else {
-            rejectMismatch(action, notification: notification, pending: pending)
+              let pending = pendingRegions[displayID],
+              let view = overlayWindow(for: displayID)?.contentView as? OverlayView,
+              view.selectionRect == pending.viewRect else {
+            print("[snip] \(action)请求缺少本屏有效选区")
+            NSSound.beep()
             return nil
         }
         return pending
-    }
-
-    /// 输出请求来自另一块屏的覆盖层。拒绝，避免输出错屏内容。
-    private func rejectMismatch(
-        _ action: String,
-        notification: Notification,
-        pending: PendingRegion
-    ) {
-        let requested = notification.userInfo?[.displayID] as? UInt32
-        print("[snip] error: \(action)请求 displayID=\(requested.map(String.init) ?? "缺失") 与待输出 displayID=\(pending.displayID) 不匹配")
-        NSSound.beep()
     }
 
     private func overlayWindow(for displayID: UInt32?) -> SnipOverlayWindow? {

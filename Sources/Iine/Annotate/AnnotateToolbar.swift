@@ -74,6 +74,9 @@ final class AnnotateToolbar: NSView {
     private var hasObjectSelection: Bool { selectedObjectKind != nil }
     private var styleKind: ShapeKind { selectedObjectKind ?? selectedKind }
     private var stylePanelRect = NSRect.zero
+    var availableStyleRowWidth: CGFloat {
+        stylePanelRect.isEmpty ? 0 : max(0, bounds.width - stylePanelRect.maxX - 6)
+    }
     private let styleName = NSTextField(labelWithString: "")
 
     private(set) var selectedKind: ShapeKind = .rect
@@ -248,9 +251,15 @@ final class AnnotateToolbar: NSView {
         moreButton = makeHoverButton(glyph: .more, title: "更多工具与操作", action: #selector(moreTapped))
         pinButton = makeHoverButton(glyph: .pin, title: "贴到屏幕", action: #selector(pinTapped))
         saveButton = makeHoverButton(glyph: .save, title: "保存 · ⌘S / ⇧ 点击快捷保存", action: #selector(saveTapped))
-        copyButton = makeHoverButton(glyph: .copy, title: "复制 · Enter", action: #selector(copyTapped))
-        finishButton = makeHoverButton(glyph: .check, title: "完成标注 · Enter", action: #selector(finishTapped))
-        cancelButton = makeHoverButton(glyph: .close, title: context == .capture ? "取消 · Esc" : "关闭编辑 · Esc", action: #selector(cancelTapped))
+        copyButton = makeHoverButton(glyph: .copy, title: context == .pin ? "复制图像" : "复制 · Enter", action: #selector(copyTapped))
+        finishButton = makeHoverButton(glyph: .check, title: context == .pin ? "完成标注 · Enter" : "完成标注", action: #selector(finishTapped))
+        let cancelTitle: String
+        switch context {
+        case .capture: cancelTitle = "取消 · Esc"
+        case .imageEditor: cancelTitle = "关闭编辑 · Esc"
+        case .pin: cancelTitle = "放弃本次标注"
+        }
+        cancelButton = makeHoverButton(glyph: .close, title: cancelTitle, action: #selector(cancelTapped))
         ratioLabel = NSTextField(labelWithString: aspectRatio.title)
         ratioLabel.isHidden = true
         addSubview(ratioLabel)

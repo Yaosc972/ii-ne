@@ -576,6 +576,20 @@ final class SettingsHarness {
             check("key-status-lazy", credentials.statusChecks == 0,
                 "打开设置并访问常规页面时不查询钥匙串")
             try translation(controller, store: store, credentials: credentials)
+            let parent = NSPanel(contentRect: NSRect(x: 80, y: 80, width: 840, height: 580),
+                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            parent.isReleasedWhenClosed = false
+            parent.makeKeyAndOrderFront(nil)
+            controller.show(relativeTo: parent)
+            check("translation-parent", controller.selectedSection == .translation
+                  && controller.window?.parent === parent && controller.window?.screen == parent.screen,
+                  "工作台进入同屏翻译设置")
+            controller.close()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            check("translation-return", parent.childWindows?.isEmpty != false && parent.isKeyWindow,
+                  "关闭设置后焦点回到工作台 active=\(NSApp.isActive) key=\(parent.isKeyWindow) visible=\(parent.isVisible) children=\(parent.childWindows?.count ?? 0)")
+            parent.close()
+            controller.show()
             try appearanceAndLayout(controller)
 
             navigate(.translation, in: controller)
@@ -605,10 +619,17 @@ final class SettingsHarness {
 
 @main
 struct SettingsE2EMain {
-    static func main() {
-        MainActor.assumeIsolated {
-            NSApplication.shared.setActivationPolicy(.accessory)
+    @MainActor static func main() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            application.activate(ignoringOtherApps: true)
+            let deadline = Date().addingTimeInterval(2)
+            while !application.isActive && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
             exit(SettingsHarness().runAll() ? 0 : 1)
         }
+        application.run()
     }
 }

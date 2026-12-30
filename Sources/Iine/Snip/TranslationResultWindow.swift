@@ -112,7 +112,7 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         self.translator = translator
         self.rewriter = rewriter
         self.recognizer = recognizer
-        let window = NSPanel(
+        let window = RecognitionPanel(
             contentRect: NSRect(x: 0, y: 0, width: 840, height: 580),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -170,12 +170,6 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         let id = requestID
         let image = self.image
         let recognize = recognizer
-        recognitionResult = nil
-        unmergedText = nil
-        results.removeAll()
-        sourceTextView.string = ""
-        sourceTextView.undoManager?.removeAllActions()
-        translatedTextView.string = ""
         phase = .recognizing
         operation = Task { [weak self] in
             do {
@@ -183,17 +177,29 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
                 let result = try await recognize(image)
                 try Task.checkCancellation()
                 guard let self, self.accepts(id) else { return }
-                self.recognitionResult = result
-                self.sourceTextView.string = self.formatted(result.text)
-                self.updateSourceLanguage()
-                guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                let text = result.text
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     self.phase = .failed("没有识别到文字。可以输入文字，或重新框选。")
                     return
                 }
+                self.operation = nil
+                self.recognitionResult = result
+                self.results.removeAll()
+                self.translatedTextView.string = ""
+                self.unmergedText = nil
+                let formattedText = self.formatted(text)
+                if self.sourceTextView.string.isEmpty {
+                    self.sourceTextView.string = formattedText
+                } else if self.sourceTextView.string != formattedText {
+                    self.replaceSource(with: formattedText, action: "重新识别")
+                    if self.formatPopup.indexOfSelectedItem == 1 { self.unmergedText = text }
+                }
+                self.updateSourceLanguage()
                 self.phase = .ready
                 if self.mode == .translation { self.translateText() }
             } catch is CancellationError {
-                return
+                guard let self, self.accepts(id) else { return }
+                self.phase = .cancelled
             } catch {
                 guard let self, self.accepts(id) else { return }
                 self.phase = .failed("文字识别失败，请重试。\(error.localizedDescription)")
@@ -230,7 +236,6 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         let id = requestID
         let translate = translator
         let rewrite = rewriter
-        results.removeValue(forKey: request.operation.mode)
         translatedTextView.string = ""
         phase = request.operation.mode == .translation ? .translating : .rewriting
         operation = Task { [weak self] in
@@ -243,22 +248,30 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
                 }
                 try Task.checkCancellation()
                 guard let self, self.accepts(id) else { return }
+                guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw TranslationError.badResponse("没有生成有效文字，请重试或更换模型")
+                }
                 self.results[request.operation.mode] = TextResult(request: request, text: output)
                 self.translatedTextView.string = output
                 self.phase = .ready
                 self.revealResult()
-            } catch is CancellationError {
-                return
             } catch {
                 guard let self, self.accepts(id) else { return }
-                self.phase = .failed(error.localizedDescription)
+                self.showCachedResult()
+                self.phase = error is CancellationError ? .cancelled : .failed(error.localizedDescription)
             }
         }
     }
 
     func cancelOperation() {
         invalidateOperation()
+        showCachedResult()
         phase = .cancelled
+    }
+
+    private func showCachedResult() {
+        let result = results[mode]
+        translatedTextView.string = result?.request == currentRequest ? result?.text ?? "" : ""
     }
 
     func textDidChange(_ notification: Notification) {
@@ -303,8 +316,6 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         configure(translateButton, #selector(processTapped))
         translateButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
         translateButton.imagePosition = .imageTrailing
-        translateButton.keyEquivalent = "\r"
-        translateButton.keyEquivalentModifierMask = [.command]
         translateButton.toolTip = "生成结果 · ⌘Enter"
         configure(useResultButton, #selector(useResult))
         configure(retryButton, #selector(retry))
@@ -318,6 +329,8 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         configure(instructionToggle, #selector(toggleInstruction))
         instructionToggle.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
         let closeButton = AppActionButton(title: "返回编辑", emphasis: .secondary, target: self, action: #selector(closeTapped))
+        closeButton.toolTip = "返回编辑 · Esc"
+        cancelButton.toolTip = "取消任务 · Esc"
         closeButton.image = NSImage(systemSymbolName: "arrow.left", accessibilityDescription: nil)
 
         let header = row([modeControl, NSView(), settingsButton])
@@ -548,7 +561,7 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         copySourceButton.isEnabled = !sourceText.isEmpty
         copyTranslationButton.isEnabled = hasResult && !phase.isBusy
         translateButton.isEnabled = !sourceText.isEmpty && !phase.isBusy
-        sourceTextView.isEditable = phase != .recognizing
+        sourceTextView.isEditable = phase != .recognizing || !sourceTextView.string.isEmpty
         retryButton.isEnabled = !phase.isBusy
         formatPopup.isEnabled = !sourceText.isEmpty && !phase.isBusy
         cancelButton.isHidden = !phase.isBusy
@@ -556,7 +569,7 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         resultCount.stringValue = mode == .text || !hasResult ? "" : "\(translatedTextView.string.count) 字"
         if phase.isBusy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         sourceTextView.placeholder = phase == .recognizing ? "正在识别截图中的文字…" : "识别、粘贴或输入文字…"
-        translatedTextView.placeholder = rewriting ? "选择语气和篇幅，点击润色。\n保留原意，让表达更顺畅。" : "选择目标语言，点击翻译。"
+        translatedTextView.placeholder = rewriting ? "润色结果" : "译文"
         if phase == .translating { translatedTextView.placeholder = "正在生成译文…" }
         if phase == .rewriting { translatedTextView.placeholder = "正在润色文字…" }
         statusLabel.textColor = AppPalette.color(.secondaryText)
@@ -571,6 +584,7 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
             statusLabel.stringValue = message
             statusLabel.textColor = AppPalette.color(.error)
         }
+        statusLabel.toolTip = statusLabel.stringValue
     }
 
     private func updateSourceLanguage() {
@@ -596,15 +610,18 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
     }
 
     private func selectMode(_ newMode: Mode) {
-        invalidateOperation()
+        guard mode != newMode else { return }
+        let recognizing = phase == .recognizing
+        if !recognizing { invalidateOperation() }
         mode = newMode
         modeControl.selectedSegment = newMode.rawValue
-        let result = results[newMode]
-        translatedTextView.string = result?.request == currentRequest ? result?.text ?? "" : ""
+        showCachedResult()
+        if recognizing {
+            animateLayout { updateControls() }
+            return
+        }
         animateLayout { phase = .ready }
-        if sourceText.isEmpty && recognitionResult == nil {
-            startRecognition()
-        } else if mode == .translation && !sourceText.isEmpty && translatedTextView.string.isEmpty {
+        if mode == .translation && !sourceText.isEmpty && translatedTextView.string.isEmpty {
             translateText()
         }
     }
@@ -616,9 +633,13 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
 
     @objc private func targetChanged() {
         guard TranslationTarget.allCases.indices.contains(targetPopup.indexOfSelectedItem) else { return }
-        target = TranslationTarget.allCases[targetPopup.indexOfSelectedItem]
+        let selected = TranslationTarget.allCases[targetPopup.indexOfSelectedItem]
+        guard selected != target else { return }
+        target = selected
         results.removeValue(forKey: .translation)
-        if !sourceText.isEmpty { translateText() }
+        translatedTextView.string = ""
+        if phase == .recognizing { updateControls() }
+        else if !sourceText.isEmpty { translateText() }
     }
 
     private func invalidateRewrite() {
@@ -645,20 +666,25 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         phase = .ready
     }
 
+    private func replaceSource(with text: String, action: String) {
+        window?.makeFirstResponder(sourceTextView)
+        sourceTextView.breakUndoCoalescing()
+        sourceTextView.insertText(text, replacementRange: NSRange(location: 0, length: (sourceTextView.string as NSString).length))
+        sourceTextView.undoManager?.setActionName(action)
+    }
+
     @objc private func useResult() {
         let result = translatedTextView.string
         guard !result.isEmpty, !phase.isBusy else { return }
         let wasTranslation = mode == .translation
-        window?.makeFirstResponder(sourceTextView)
-        sourceTextView.breakUndoCoalescing()
-        sourceTextView.insertText(result, replacementRange: NSRange(location: 0, length: (sourceTextView.string as NSString).length))
-        sourceTextView.undoManager?.setActionName(wasTranslation ? "润色译文" : "使用润色结果")
+        replaceSource(with: result, action: wasTranslation ? "润色译文" : "使用润色结果")
         if wasTranslation { selectMode(.rewrite) }
         statusLabel.stringValue = "已放入原文，可继续编辑或撤销"
     }
 
     @objc private func retry() { startRecognition() }
-    @objc private func processTapped() {
+    @objc fileprivate func processTapped() {
+        guard translateButton.isEnabled, mode != .text else { return }
         window?.makeFirstResponder(sourceTextView)
         if let request = currentRequest { processText(request) }
     }
@@ -672,6 +698,27 @@ final class RecognitionResultWindow: NSWindowController, NSWindowDelegate, NSTex
         callback?()
     }
     @objc private func closeTapped() { close() }
+}
+
+@MainActor
+private final class RecognitionPanel: NSPanel {
+    override func sendEvent(_ event: NSEvent) {
+        guard event.type == .keyDown, let panel = windowController as? RecognitionResultWindow,
+              (firstResponder as? NSTextView)?.hasMarkedText() != true else {
+            super.sendEvent(event)
+            return
+        }
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        switch (event.keyCode, flags) {
+        case (53, []):
+            guard !event.isARepeat else { return }
+            if panel.phase.isBusy { panel.cancelOperation() } else { panel.close() }
+        case (36, .command), (76, .command):
+            if !event.isARepeat { panel.processTapped() }
+        case (13, .command): panel.close()
+        default: super.sendEvent(event)
+        }
+    }
 }
 
 @MainActor

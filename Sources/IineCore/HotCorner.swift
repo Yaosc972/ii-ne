@@ -94,7 +94,12 @@ public struct HotCornerTracker {
 
     public func corner(at cursor: CGPoint, screens: [CGRect]) -> ScreenCorner? {
         for corner in ScreenCorner.allCases where configuration.corners.contains(corner) {
-            for screen in screens where corner.zone(in: screen, size: configuration.zoneSize).contains(cursor) {
+            for screen in screens {
+                let zone = corner.zone(in: screen, size: configuration.zoneSize)
+                guard zone.contains(cursor) else { continue }
+                // 跨屏通道上的角无法挡住鼠标，经过或切换窗口时容易误触。
+                let neighborhood = zone.insetBy(dx: -1, dy: -1)
+                if screens.contains(where: { $0 != screen && $0.intersects(neighborhood) }) { continue }
                 return corner
             }
         }

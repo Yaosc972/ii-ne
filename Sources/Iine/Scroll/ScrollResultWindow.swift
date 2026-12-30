@@ -7,7 +7,7 @@ final class ScrollResultWindow: NSWindow {
     var onDocumentChange: ((CGImage, [Annotation]) -> Void)?
     var onClose: (() -> Void)?
     var onRecognize: ((CGImage, CGFloat, Bool, NSWindow) -> Void)?
-    private(set) var translationTarget: TranslationTarget = .auto
+    private(set) var translationTarget: TranslationTarget
     private let image: CGImage
     private let scale: CGFloat
     let canvas: AnnotationCanvas
@@ -21,15 +21,16 @@ final class ScrollResultWindow: NSWindow {
     var annotations: [Annotation] { canvas.annotations }
     var document: PasteImage { PasteImage(image: image, pointSize: canvas.canvasSize, annotations: annotations) }
 
-    init(image: CGImage, scale: CGFloat, annotations: [Annotation] = []) {
+    init(image: CGImage, scale: CGFloat, annotations: [Annotation] = [], screen: NSScreen? = nil) {
         self.image = image
         self.scale = scale
+        translationTarget = TranslationTarget(rawValue: SettingsStore().load().translationTargetLanguage) ?? .auto
         lastReportedAnnotations = annotations
         let points = NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         let style = ShapeCatalog.entry(for: .rect)!.defaultStyle
         canvas = AnnotationCanvas(base: image, cropOriginPx: .zero, scale: scale, initialStyle: style)
         annotationToolbar = AnnotateToolbar(initialKind: .rect, initialStyle: style, context: .imageEditor)
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
+        let visible = (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
         let size = NSSize(width: min(max(points.width, annotationToolbar.frame.width + 16), visible.width * 0.9),
             height: min(max(points.height + 100, 360), visible.height * 0.85))
         super.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable],
@@ -66,7 +67,7 @@ final class ScrollResultWindow: NSWindow {
         layoutContent()
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: max(0, points.height - scrollView.contentView.bounds.height)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
-        center()
+        setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2))
         makeFirstResponder(canvas)
     }
 
@@ -93,6 +94,7 @@ final class ScrollResultWindow: NSWindow {
         }
         annotationToolbar.onExtractText = { [weak self] in self?.recognize(translate: false) }
         annotationToolbar.onTranslate = { [weak self] in self?.recognize(translate: true) }
+        annotationToolbar.updateTranslationTarget(translationTarget)
         annotationToolbar.onTranslationTargetChange = { [weak self] in self?.translationTarget = $0 }
         annotationToolbar.onScanBarcode = { [weak self] in self?.scanBarcode() }
         annotationToolbar.onShare = { [weak self] in self?.shareImage() }
@@ -152,7 +154,10 @@ final class ScrollResultWindow: NSWindow {
     }
 
     private func quickSave() {
-        guard let image = flattenedImage(), let data = ImageOutput.pngData(from: image) else { return }
+        guard let image = flattenedImage(), let data = ImageOutput.pngData(from: image) else {
+            annotationToolbar.showMessage("无法合成图像")
+            return
+        }
         let directory = SettingsStore().load().quickSaveDirectory
         let store = directory.map { QuickSaveStore(directory: URL(fileURLWithPath: $0, isDirectory: true)) } ?? QuickSaveStore()
         do { _ = try store.write(data); annotationToolbar.showMessage("图像已保存") }
@@ -187,7 +192,10 @@ final class ScrollResultWindow: NSWindow {
 
     override func keyDown(with event: NSEvent) {
         let key = (event.charactersIgnoringModifiers ?? "").lowercased()
-        if event.modifierFlags.contains(.command), key == "s" { saveImage(); return }
+        if event.modifierFlags.contains(.command), key == "s" {
+            if event.modifierFlags.contains(.shift) { quickSave() } else { saveImage() }
+            return
+        }
         if event.modifierFlags.contains(.command), key == "c" { copyImage(); return }
         super.keyDown(with: event)
     }

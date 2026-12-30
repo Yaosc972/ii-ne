@@ -66,6 +66,27 @@ private actor FixedCapturer: ScrollFrameCapturing {
     func capture(globalRect: CGRect) async -> CGImage? { frame }
 }
 
+private actor BurstCapturer: ScrollFrameCapturing {
+    private let last: CGImage
+    private var sink: AsyncStream<CGImage>.Continuation?
+    private(set) var starts = 0
+    init(last: CGImage) { self.last = last }
+    func capture(globalRect: CGRect) async -> CGImage? { last }
+
+    func startStream(globalRect: CGRect) async -> ScrollFrameStream? {
+        let (frames, sink) = AsyncStream.makeStream(of: CGImage.self, bufferingPolicy: .bufferingNewest(5))
+        starts += 1
+        self.sink = sink
+        return ScrollFrameStream(frames: frames, finish: { sink.finish() })
+    }
+
+    func send(_ frames: [CGImage]) {
+        for frame in frames { sink?.yield(frame) }
+    }
+
+    func disconnect() { sink?.finish() }
+}
+
 @MainActor
 private final class ResourceHarness {
     private struct Missing: Error { let message: String }
@@ -347,6 +368,63 @@ private final class ResourceHarness {
         check(finished == 1, "SCROLL 重复完成不会重复交付结果")
     }
 
+    private func scrollLastFrame() async throws {
+        let display = CGRect(x: -1440, y: -120, width: 1440, height: 900)
+        let rect = CGRect(x: -1430.25, y: -110.25, width: 160, height: 200)
+        let aligned = ScreenScrollFrameCapturer.alignedCaptureRect(rect, bounds: display, scale: 2)
+        check(aligned == CGRect(x: -1430.5, y: -110.5, width: 160.5, height: 200.5),
+              "SCROLL 副屏小数选区与首帧裁切共用整像素边界")
+        let page = try image(width: 320, height: 480)
+        let first = try require(page.cropping(to: CGRect(x: 0, y: 0, width: 320, height: 400)), "首帧缺失")
+        let last = try require(page.cropping(to: CGRect(x: 0, y: 80, width: 320, height: 400)), "尾帧缺失")
+        let controller = ScrollCaptureController(capturer: FixedCapturer(frame: last), globalRect: .zero, interval: 5)
+        defer { controller.cancel() }
+        var result: CGImage?
+        controller.onFinish = { result = $0 }
+        controller.start(firstFrame: first)
+        controller.finish()
+        guard await waitUntil({ result != nil }) else { throw Missing(message: "立即完成没有返回结果") }
+        let output = try require(result, "立即完成后输出缺失")
+        check(try pixels(output) == pixels(page), "SCROLL 定时器尚未抓帧时完成也保留最后滚动的内容")
+        check(controller.firstFrameOriginYPx == 80, "SCROLL 原标注保持在长图首帧的位置")
+    }
+
+    private func scrollBurst() async throws {
+        let page = try image(width: 320, height: 900)
+        let frames = try [0, 72, 150, 250, 330, 410, 500].map { offset in
+            try require(page.cropping(to: CGRect(x: 0, y: offset, width: 320, height: 400)), "滚动样本缺失")
+        }
+        let source = BurstCapturer(last: frames[6])
+        let controller = ScrollCaptureController(capturer: source, globalRect: .zero)
+        defer { controller.cancel() }
+        var height: CGFloat = 0
+        var result: CGImage?
+        controller.onUpdate = { height = $0.pixelSize.height }
+        controller.onFinish = { result = $0 }
+        controller.start(firstFrame: frames[0])
+        guard await waitUntil({ height == 400 }) else { throw Missing(message: "首帧预览超时") }
+        await source.send([frames[1], frames[2]])
+        check(await waitUntil { height == 550 }, "SCROLL 快速连帧停止后预览包含最后一帧")
+        controller.pause()
+        await source.send([frames[6]])
+        controller.resume()
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        while await source.starts < 2 && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        check(await source.starts == 2 && height == 550, "SCROLL 暂停后释放旧流，恢复从原位置继续")
+        await source.send([frames[3], frames[4], frames[5]])
+        controller.finish()
+        guard await waitUntil({ result != nil }), let result else { throw Missing(message: "连帧完成超时") }
+        check(try pixels(result) == pixels(page), "SCROLL 立即完成按顺序处理过渡帧，再补抓末屏")
+
+        height = 0
+        controller.start(firstFrame: frames[5])
+        guard await waitUntil({ height == 400 }) else { throw Missing(message: "重新开始超时") }
+        await source.disconnect()
+        check(await waitUntil { height == 490 }, "SCROLL 连续取帧中断后回退单帧截图并接续已拼内容")
+    }
+
     private func scrollTimeoutAndRelease() async throws {
         let frame = try image(width: 320, height: 240)
         let capturer = SuspendedCapturer()
@@ -556,6 +634,8 @@ private final class ResourceHarness {
         await test("unchangedEditorDoesNotRewrite") { try await unchangedEditorDoesNotRewrite() }
         await test("flushLastEditorChange") { try await flushLastEditorChange() }
         await test("scrollAsyncCompletion") { try await scrollAsyncCompletion() }
+        await test("scrollLastFrame") { try await scrollLastFrame() }
+        await test("scrollBurst") { try await scrollBurst() }
         await test("scrollTimeoutAndRelease") { try await scrollTimeoutAndRelease() }
         await test("resumeAfterTimedOutCaptureReturns") { try await resumeAfterTimedOutCaptureReturns() }
         await test("scrollCancellationDuringUpdate") { try await scrollCancellationDuringUpdate() }

@@ -15,6 +15,7 @@ final class PinToolbar: NSView {
     var onSave: (() -> Void)?
     var onClose: (() -> Void)?
     var onAnnotate: (() -> Void)?
+    var onRecognize: ((Bool) -> Void)?
 
     var maximumWidth: CGFloat = .greatestFiniteMagnitude {
         didSet {
@@ -23,7 +24,7 @@ final class PinToolbar: NSView {
         }
     }
 
-    private enum LayoutMode { case full, compact, menuOnly }
+    private enum LayoutMode { case full, primary, compact, menuOnly }
 
     private struct Action {
         let glyph: ToolbarGlyph
@@ -40,7 +41,9 @@ final class PinToolbar: NSView {
          Action(glyph: .flipVertical, title: "垂直翻转", selector: #selector(flipVerticalTapped))],
         [Action(glyph: .grayscale, title: "灰度", selector: #selector(grayscaleTapped)),
          Action(glyph: .invert, title: "反色", selector: #selector(invertedTapped))],
-        [Action(glyph: .brush, title: "标注", selector: #selector(annotateTapped))],
+        [Action(glyph: .brush, title: "标注", selector: #selector(annotateTapped)),
+         Action(glyph: .extractText, title: "提取文字", selector: #selector(extractTextTapped)),
+         Action(glyph: .translate, title: "翻译", selector: #selector(translateTapped))],
         [Action(glyph: .copy, title: "复制图像", selector: #selector(copyTapped)),
          Action(glyph: .save, title: "另存为", selector: #selector(saveTapped)),
          Action(glyph: .close, title: "关闭", selector: #selector(closeTapped))],
@@ -54,6 +57,7 @@ final class PinToolbar: NSView {
     private let sizeLabel = NSTextField(labelWithString: "大小: 100%")
     private var stack: NSStackView!
     private var fullViews: [NSView] = []
+    private var primaryViews: [NSView] = []
     private var compactViews: [NSView] = []
     private var moreButton: NSButton!
     private var layoutMode: LayoutMode = .full
@@ -84,6 +88,9 @@ final class PinToolbar: NSView {
         moreButton = Self.glyphButton(.more, "更多贴图操作", #selector(showMore(_:)), target: self)
         compactViews = Self.compactActions.compactMap { buttons[$0] }
         compactViews.insert(moreButton, at: compactViews.count - 1)
+        primaryViews = compactViews
+        let recognition = [#selector(extractTextTapped), #selector(translateTapped)]
+        primaryViews.insert(contentsOf: recognition.compactMap { buttons[$0] }, at: 1)
         stack = NSStackView()
         stack.setViews(fullViews, in: .center)
         stack.orientation = .horizontal
@@ -127,6 +134,8 @@ final class PinToolbar: NSView {
         let mode: LayoutMode
         if width(of: fullViews) <= maximumWidth {
             mode = .full
+        } else if width(of: primaryViews) <= maximumWidth {
+            mode = .primary
         } else if width(of: compactViews) <= maximumWidth {
             mode = .compact
         } else {
@@ -137,6 +146,7 @@ final class PinToolbar: NSView {
             let views: [NSView]
             switch mode {
             case .full: views = fullViews
+            case .primary: views = primaryViews
             case .compact: views = compactViews
             case .menuOnly: views = [moreButton]
             }
@@ -149,8 +159,9 @@ final class PinToolbar: NSView {
 
     private func updateOverflowMenu() {
         let menu = NSMenu(title: "贴图操作")
+        let visible = Set(stack.views.compactMap { ($0 as? NSButton)?.action })
         for group in Self.actionGroups {
-            let actions = group.filter { layoutMode != .compact || !Self.compactActions.contains($0.selector) }
+            let actions = group.filter { !visible.contains($0.selector) }
             guard !actions.isEmpty else { continue }
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             for action in actions {
@@ -210,6 +221,8 @@ final class PinToolbar: NSView {
     @objc private func grayscaleTapped() { onGrayscale?() }
     @objc private func invertedTapped() { onInverted?() }
     @objc private func annotateTapped() { onAnnotate?() }
+    @objc private func extractTextTapped() { onRecognize?(false) }
+    @objc private func translateTapped() { onRecognize?(true) }
     @objc private func copyTapped() { onCopy?() }
     @objc private func saveTapped() { onSave?() }
     @objc private func closeTapped() { onClose?() }

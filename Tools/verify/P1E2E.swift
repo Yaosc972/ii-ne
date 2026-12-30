@@ -292,8 +292,10 @@ final class Harness {
             if run == 1 {
                 _ = capture("01-overlay-fullscreen.png")
             }
-            if visibleOverlayWindows.count != 1 {
-                fail("PERF", "第 \(run) 次 start 后可见覆盖窗口数=\(visibleOverlayWindows.count)，期望 1")
+            let displays = Set(NSScreen.screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value })
+            let covered = visibleOverlayWindows.compactMap { ($0.contentView as? OverlayView)?.shot.displayID }
+            if covered.count != displays.count || Set(covered) != displays {
+                fail("PERF", "第 \(run) 次启动覆盖屏幕 \(covered)，期望 \(displays)")
             }
             controller.cancel()
             pump(0.12)
@@ -324,11 +326,15 @@ final class Harness {
 
     func runOverlayCoverage() {
         guard let (window, view) = beginSession("OVERLAY") else { return }
-        let screenFrame = NSScreen.screens.first?.frame ?? .zero
-        if window.frame == screenFrame, view.bounds.size == screenFrame.size {
-            pass("OVERLAY", "覆盖窗口 frame=\(window.frame) 与屏幕一致，冻结图 \(view.shot.image.width)x\(view.shot.image.height)")
-        } else {
-            fail("OVERLAY", "窗口 frame=\(window.frame) 屏幕=\(screenFrame) 视图=\(view.bounds)")
+        for overlay in visibleOverlayWindows {
+            guard let screen = overlay.screen, let content = overlay.contentView as? OverlayView,
+                  overlay.frame == screen.frame, content.bounds.size == screen.frame.size,
+                  let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  id.uint32Value == content.shot.displayID else {
+                fail("OVERLAY", "窗口与冻结帧不匹配 \(overlay.frame)")
+                continue
+            }
+            pass("OVERLAY", "屏幕 \(id) 坐标与冻结帧一致")
         }
         _ = capture("02-overlay-session.png")
         keyDown(53, characters: "\u{1b}", in: window, view: view)
@@ -337,6 +343,34 @@ final class Harness {
         } else {
             fail("OVERLAY-ESC", "Esc 后仍有 \(visibleOverlayWindows.count) 个可见覆盖窗口")
         }
+    }
+
+    private func runMultiDisplayOutput() {
+        guard NSScreen.screens.count > 1 else {
+            info("MULTI-OUTPUT", "需要外接屏")
+            return
+        }
+        guard let (_, first) = beginSession("MULTI-OUTPUT") else { return }
+        defer { endSession() }
+        guard let second = visibleOverlayWindows.compactMap({ $0.contentView as? OverlayView })
+            .first(where: { $0.shot.displayID != first.shot.displayID }) else {
+            fail("MULTI-OUTPUT", "第二块屏幕缺少覆盖层")
+            return
+        }
+        let rect = CGRect(x: 100, y: 120, width: 300, height: 160)
+        first.applyInitialSelection(rect)
+        second.applyInitialSelection(CGRect(x: 50, y: 70, width: 210, height: 180))
+        let pixels = RectMath.imageRect(fromViewRect: rect, viewHeight: first.bounds.height, scale: first.shot.scale)
+        let expected = ImageOutput.crop(first.shot.image, to: pixels)
+        NSPasteboard.general.clearContents()
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: first.window?.windowNumber ?? 0, context: nil,
+            characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8) else {
+            fail("MULTI-OUTPUT", "构造复制按键失败")
+            return
+        }
+        first.keyDown(with: event)
+        verifyClipboardPixels("MULTI-OUTPUT", expected: expected)
     }
 
     // MARK: - 拖拽选区 + Enter 复制
@@ -915,9 +949,10 @@ final class Harness {
             fail("HISTORY-MENU-EMPTY", "历史为空时清空历史项未禁用")
         }
 
+        let mouse = NSEvent.mouseLocation
         controller.startReplayingHistory(at: 0)
         pump(0.4)
-        guard let window = visibleOverlayWindows.first,
+        guard let window = visibleOverlayWindows.first(where: { $0.frame.contains(mouse) }),
               let view = window.contentView as? OverlayView else {
             fail("HISTORY-REPLAY", "startReplayingHistory 后没有可见覆盖窗口")
             return
@@ -1033,6 +1068,7 @@ final class Harness {
         runTransparentWhiteboardExport()
         runHistoryMenu()
 
+        runMultiDisplayOutput()
         print("SUMMARY passes=\(passes) failures=\(failures)")
         exit(failures == 0 ? 0 : 1)
     }

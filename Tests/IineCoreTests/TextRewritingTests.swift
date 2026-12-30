@@ -64,7 +64,7 @@ struct TextRewritingTests {
 
     @Test func whitespaceOnlyServiceResultIsAnError() {
         let payload = #"{"choices":[{"message":{"content":" \n\t "}}]}"#
-        #expect(throws: TranslationError.badResponse(payload)) {
+        #expect(throws: TranslationError.badResponse("没有生成有效文字，请重试或更换模型")) {
             try DeepSeekTranslationProvider.parseResponse(Data(payload.utf8))
         }
     }
