@@ -10,11 +10,13 @@ fi
 
 mkdir -p /tmp/iine-verify/build
 
+# shellcheck source=Tools/verify/app-sources.sh
+source "$PWD/Tools/verify/app-sources.sh"
+iine_load_app_sources "$PWD"
+
 swiftc -O -target "$(uname -m)-apple-macos12.0" \
     -I "$PWD/.build/release" \
-    Sources/Iine/UI/AppComponents.swift \
-    Sources/Iine/UI/FormControls.swift \
-    Sources/Iine/Settings/SettingsWindowController.swift \
+    "${APP_SOURCES[@]}" \
     Tools/verify/SettingsE2E.swift \
     "$PWD/.build/release/IineCore.o" \
     -o /tmp/iine-verify/build/settingsharness

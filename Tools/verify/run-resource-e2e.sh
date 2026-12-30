@@ -5,16 +5,14 @@ if [ "${IINE_SKIP_BUILD:-0}" != "1" ]; then
     ./build.sh
 fi
 mkdir -p /tmp/iine-verify/build
-sources=()
-while IFS= read -r source; do
-    case "$source" in
-        */main.swift) ;;
-        *) sources+=("$source") ;;
-    esac
-done < <(rg --files Sources/Iine -g '*.swift' | sort)
+
+# shellcheck source=Tools/verify/app-sources.sh
+source "$PWD/Tools/verify/app-sources.sh"
+iine_load_app_sources "$PWD"
+
 swiftc -O -target "$(uname -m)-apple-macos12.0" \
     -I "$PWD/.build/release" \
-    "${sources[@]}" Tools/verify/ResourceE2E.swift \
+    "${APP_SOURCES[@]}" Tools/verify/ResourceE2E.swift \
     "$PWD/.build/release/IineCore.o" \
     -o /tmp/iine-verify/build/resourceharness
 if [ "${IINE_COMPILE_ONLY:-0}" != "1" ]; then

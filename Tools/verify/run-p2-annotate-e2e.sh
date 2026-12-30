@@ -10,23 +10,13 @@ fi
 
 mkdir -p /tmp/iine-verify/build /tmp/iine-verify/evidence
 
+# shellcheck source=Tools/verify/app-sources.sh
+source "$PWD/Tools/verify/app-sources.sh"
+iine_load_app_sources "$PWD"
+
 swiftc -O -target "$(uname -m)-apple-macos12.0" \
     -I "$PWD/.build/release" \
-    Sources/Iine/Snip/SnipController.swift \
-    Sources/Iine/Snip/OverlayView.swift \
-    Sources/Iine/Snip/InlineTranslationBar.swift \
-    Sources/Iine/Snip/SnipOverlayWindow.swift \
-    Sources/Iine/Snip/TranslationResultWindow.swift \
-    Sources/Iine/UI/AppComponents.swift \
-    Sources/Iine/UI/FormControls.swift \
-    Sources/Iine/Scroll/ScrollCaptureController.swift \
-    Sources/Iine/Scroll/ScrollFrameCapturer.swift \
-    Sources/Iine/Scroll/ScrollDebug.swift \
-    Sources/Iine/Scroll/ScrollResultWindow.swift \
-    Sources/Iine/Annotate/AnnotateToolbar.swift \
-    Sources/Iine/Annotate/ToolbarGlyphs.swift \
-    Sources/Iine/Annotate/AnnotationCanvas.swift \
-    Sources/Iine/Annotate/ToolStyleStore.swift \
+    "${APP_SOURCES[@]}" \
     Tools/verify/P2AnnotateE2E.swift \
     "$PWD/.build/release/IineCore.o" \
     -o /tmp/iine-verify/build/p2annotateharness

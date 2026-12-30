@@ -1,0 +1,12 @@
+name: Check harness sources
+on:
+  push:
+  pull_request:
+
+jobs:
+  harness-sources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check E2E compile lists against app sources
+        run: bash Tools/verify/check-harness-sources.sh
